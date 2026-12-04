@@ -1,0 +1,16 @@
+{
+  "owner_open_id": "ou_你的飞书open_id",
+  "owner_name": "你的飞书姓名",
+  "allow": ["你的飞书姓名"],
+  "project_roots": ["~/Desktop"],
+  "state_dir": "~/.lark-req-to-dev",
+  "claude": {
+    "bin": "~/.local/bin/claude",
+    "model": "opus",
+    "proxy_check": "",
+    "front_timeout_sec": 3600,
+    "dev_timeout_sec": 10800
+  },
+  "max_attempts": 3,
+  "lookback_minutes": 10
+}
