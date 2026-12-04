@@ -12,7 +12,7 @@
   collect.py worktree-ok <R-编号> <仓库>    工作区干净或只有该需求留下的改动时返回 0
   collect.py projects                     列出本机项目（名称、路径、流程，制表符分隔）
   collect.py allow                        重新解析并显示白名单
-  collect.py send <open_id> <文件> <幂等键>  机器人私聊（只能发给白名单内的人；模型唯一的发消息方式）
+  collect.py send <open_id|群 chat_id> <文件> <幂等键>  机器人发消息（只能发给白名单内的人和群；模型唯一的发消息方式）
   collect.py get <R-编号> <字段>           输出需求 state.json 的某个顶层字段
   collect.py owner-chat [<chat_id>]       读取 / 写入全局 owner_chat_id
 """
@@ -112,6 +112,10 @@ def projects():
     return out
 
 
+def norm(name):  # 比较名字时忽略空格和中英文逗号的区别
+    return "".join((name or "").split()).replace("，", ",")
+
+
 def allow(refresh=False):
     """把 config.allow（人名 / 群:群名 / open_id / chat_id / all）解析成 ID。owner 始终允许。"""
     entries = CFG.get("allow", [])
@@ -134,7 +138,7 @@ def allow(refresh=False):
     for n in names:
         is_group = n.startswith(("群:", "群："))  # 直接写名字只代表人，避免和同名群混淆
         name = n[2:].strip() if is_group else n
-        same = [x for x in chats if x.get("name") == name]
+        same = [x for x in chats if norm(x.get("name")) == norm(name)]
         hit = [x for x in same if is_group != bool(x.get("p2p_target_id"))]
         if len(hit) != 1:
             c["problems"].append(f"「{n}」" + (f"是群名，要加这个群请写成「群:{n}」" if same and not hit and not is_group
@@ -150,6 +154,9 @@ def allow(refresh=False):
 
 def can_contact(oid):
     a = allow()
+    if oid.startswith("oc_"):  # 群：在白名单里，或 24 小时内有允许的人在群里 @过机器人
+        t = read_json(GUARD / "reply_groups.json", {}).get(oid)
+        return a["all"] or oid in a["groups"] or bool(t and now() - dt.datetime.fromisoformat(t) < dt.timedelta(days=1))
     if a["all"] or oid == ME or oid in a["people"]:
         return True
     via = read_json(GUARD / "via_group.json", {})  # 在白名单群里 @过我的人
@@ -187,6 +194,40 @@ def chat_messages(chat_id, start, as_):
     data = lark("im", "+chat-messages-list", "--as", as_, "--chat-id", chat_id, "--start", start,
                 "--order", "asc", "--page-all", "--page-limit", "5", "--no-reactions")
     return data.get("messages") or []
+
+
+def at_bot_events(start, t, al, owner_chat, fresh, via, by_source):
+    """机器人所在的群里 @机器人 的消息。用户身份读取（机器人身份没有读群消息的权限）。"""
+    f = GUARD / "at_bot.json"
+    c = read_json(f)
+    if not c:  # 首次运行：记下机器人的 open_id，只处理从现在开始的消息
+        chats = lark("im", "+chat-list", "--as", "user", "--types", "p2p", "--page-size", "100",
+                     "--page-all", "--page-limit", "50").get("chats") or []
+        bot = next((x.get("p2p_target_id") for x in chats if x.get("chat_id") == owner_chat), None)
+        if bot:
+            write_json(f, {"bot": bot, "since": iso(t)})
+        return []
+    out, replies = {}, read_json(GUARD / "reply_groups.json", {})
+    for g in lark("im", "+chat-list", "--as", "bot", "--page-size", "100", "--page-all", "--page-limit", "5").get("chats") or []:
+        cid = g["chat_id"]
+        try:
+            ms = chat_messages(cid, max(start, c["since"]), "user")
+        except SystemExit as e:
+            print(f"读取群消息失败（{cid}）：{e}")
+            continue
+        for m in ms:
+            s = m.get("sender") or {}
+            if not fresh(m) or s.get("sender_type") != "user" or c["bot"] not in [x.get("id") for x in m.get("mentions") or []]:
+                continue
+            if not (al["all"] or cid in al["groups"] or s["id"] == ME or s["id"] in al["people"]):
+                continue
+            if cid in al["groups"] and cid not in via.setdefault(s["id"], []):
+                via[s["id"]].append(cid)
+            replies[cid] = iso(t)
+            out.setdefault((cid, s["id"]), []).append(m)
+    write_json(GUARD / "reply_groups.json", replies)
+    write_json(GUARD / "via_group.json", via)
+    return [("group_at_bot", cid, "group", by_source.get((cid, sid)), ms) for (cid, sid), ms in out.items()]
 
 
 def cmd_collect():
@@ -240,6 +281,8 @@ def cmd_collect():
             cid = sh.get("chat_id")
             if not cid or cid == owner_chat or not can_contact(sh.get("open_id")):
                 continue
+            if cid == (r.get("source") or {}).get("chat_id"):  # 群里的回复由 D 收取
+                continue
             ms = [m for m in chat_messages(cid, start, "bot")
                   if fresh(m) and (m.get("sender") or {}).get("sender_type") == "user"
                   and (m.get("sender") or {}).get("id") != ME]
@@ -252,6 +295,11 @@ def cmd_collect():
               if fresh(m) and (m.get("sender") or {}).get("id") == ME]
         if ms:
             events.append(("owner_reply", owner_chat, "p2p", None, ms))
+
+    # D. 群里 @机器人
+    if owner_chat:
+        taken = {m["message_id"] for e in events for m in e[4]}
+        events += at_bot_events(start, t, al, owner_chat, lambda m: fresh(m) and m["message_id"] not in taken, via, by_source)
 
     stamp = t.strftime("%Y%m%dT%H%M%S")
     for i, (kind, chat_id, chat_type, rid, ms) in enumerate(events, 1):
@@ -356,7 +404,7 @@ def cmd_send(oid, path, key):
     p = pathlib.Path(path).resolve()
     if STATE_DIR.resolve() not in p.parents:
         raise SystemExit("拒绝发送：消息文件必须在状态目录内")
-    d = lark("im", "+messages-send", "--as", "bot", "--user-id", oid, "--markdown", "-",
+    d = lark("im", "+messages-send", "--as", "bot", "--chat-id" if oid.startswith("oc_") else "--user-id", oid, "--markdown", "-",
              "--idempotency-key", key, stdin=p.read_text(encoding="utf-8"))
     mid, cid = d.get("message_id"), d.get("chat_id")
     if mid and not cid:

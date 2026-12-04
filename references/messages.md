@@ -11,7 +11,7 @@ python3 <skill 目录>/scripts/collect.py send <open_id> <state_dir>/reqs/<R-编
 ```
 
 - 与具体需求无关的回复（和 owner 聊天）：文件写到 `<state_dir>/chat/<事件 id>.md`，幂等键用 `chat-<事件 id>`。
-- 给同事：用同事的 open_id；给我：用 `config.json.owner_open_id`。
+- 给同事：用同事的 open_id；给我：用 `config.json.owner_open_id`；发到群里：用群的 `chat_id`（何时发群里见 SKILL.md“在哪问，就在哪答”）。
 - 最后一个参数是幂等键，不超过 50 个字符，同一条消息重试时保持不变，避免重复发送。
 - 发送后从返回 JSON 取 `message_id` 和 `chat_id`，写入 `state.json`（规则见 [state.md](state.md)）。
 - 禁止：直接调用 `lark-cli im +messages-send` / `+messages-reply`、给 `stakeholders` 以外的人发消息。

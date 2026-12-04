@@ -89,7 +89,7 @@
 ```json
 {
   "id": "20261204T150000-01",
-  "kind": "inbound | clarify_reply | owner_reply",
+  "kind": "inbound | clarify_reply | owner_reply | group_at_bot",
   "req_id": "R-... 或 null",
   "chat_id": "oc_...",
   "chat_type": "p2p | group",
