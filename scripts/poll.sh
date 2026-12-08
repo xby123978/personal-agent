@@ -1,5 +1,5 @@
 #!/bin/bash
-# lark-req-to-dev 定时入口：launchd 每 2 分钟调用一次（见 setup.sh --install）。
+# lark-req-to-dev 定时入口：launchd 每分钟调用一次（见 setup.sh --install）。
 #   1. collect.py 拉取新消息 → queue/ 事件文件（不调模型）
 #   2. 逐个事件调 claude -p（前台权限：只读代码 + 机器人发消息 + 写飞书文档 + 写状态目录 / 仓库 .scratch）
 #   3. 对 ready_to_implement 的需求：校验确认消息 + 工作区干净 → 调 claude -p（开发权限）
@@ -51,7 +51,7 @@ push() {  # push <markdown>：机器人私聊 owner；失败回退 macOS 通知
     osascript -e "display notification \"飞书推送失败，详见 $LOG\" with title \"需求助手\"" >/dev/null 2>&1 || true
   fi
 }
-alert_once() {  # 同一原因每天只提醒一次，避免每 2 分钟刷屏
+alert_once() {  # 同一原因每天只提醒一次，避免每分钟刷屏
   local key; key="$STATE/runs/alert.$(date +%F).$(printf '%s' "$1" | shasum | cut -c1-12)"
   [ -e "$key" ] && return 0
   touch "$key"; push "**【需求助手异常】** $1"$'\n\n'"日志：\`$LOG\`"

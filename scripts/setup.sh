@@ -2,7 +2,7 @@
 # lark-req-to-dev 一次性设置。
 #   setup.sh check       只检查依赖、登录与权限（不发消息、不改系统）
 #   setup.sh hello       机器人给我发一条“已就绪”，记录机器人私聊会话 id，并验证机器人能读该会话
-#   setup.sh install     安装并启动 launchd 定时任务（每 2 分钟一次）
+#   setup.sh install     安装并启动 launchd 定时任务（每分钟一次）
 #   setup.sh uninstall   停止并移除 launchd 定时任务
 set -u
 SKILL="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -103,7 +103,7 @@ install() {
   <key>ProgramArguments</key>
   <array><string>$APP/Contents/MacOS/runner</string></array>
   <key>AssociatedBundleIdentifiers</key><string>$APP_ID</string>
-  <key>StartInterval</key><integer>120</integer>
+  <key>StartInterval</key><integer>60</integer>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>$STATE/logs/launchd.out</string>
   <key>StandardErrorPath</key><string>$STATE/logs/launchd.err</string>
@@ -111,7 +111,7 @@ install() {
 </plist>
 EOF
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
-  launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "已安装定时任务：${PLIST}（每 2 分钟一次）"
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "已安装定时任务：${PLIST}（每分钟一次）"
 }
 
 uninstall() {

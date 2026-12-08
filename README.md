@@ -10,7 +10,7 @@
 cp config.example.json config.json   # 填入自己的信息
 ./scripts/setup.sh check             # 检查依赖和登录
 ./scripts/setup.sh hello             # 机器人给你发一条消息
-./scripts/setup.sh install           # 启动后台任务，每 2 分钟检查一次
+./scripts/setup.sh install           # 启动后台任务，每分钟检查一次
 ```
 
 停用：`./scripts/setup.sh uninstall`
