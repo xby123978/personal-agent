@@ -1,6 +1,6 @@
 ---
 name: lark-req-to-dev
-description: 飞书需求到开发的后台工作流：监听我直接发给机器人的需求，以及白名单内同事私聊我、白名单群里 @我 的需求，用机器人身份向提需求的同事追问到完全理解为止，按 tripo-studio dev 流程产出技术方案，生成飞书需求分析文档和技术文档并私聊发给我（附同事原始需求与聊天上下文）；我确认后在本地项目开发测试，完成后通知我验收。由 scripts/poll.sh 定时触发，也可在会话中说「用 lark-req-to-dev 处理事件 <文件>」手动调用。不用于普通聊天回复、飞书项目（Meego）排期操作。
+description: 飞书需求到开发的后台工作流：监听我直接发给机器人的需求，以及白名单内同事私聊我、白名单群里 @我 的需求，用机器人身份向提需求的同事追问到完全理解为止，按 dev 流程产出技术方案，生成飞书需求分析文档和技术文档并私聊发给我（附同事原始需求与聊天上下文）；我确认后在本地项目开发测试，完成后通知我验收。由 scripts/poll.sh 定时触发，也可在会话中说「用 lark-req-to-dev 处理事件 <文件>」手动调用。不用于普通聊天回复、飞书项目（Meego）排期操作。
 ---
 
 # 飞书需求 → 开发 工作流（lark-req-to-dev）
@@ -18,7 +18,7 @@ description: 飞书需求到开发的后台工作流：监听我直接发给机�
 | [references/clarify.md](references/clarify.md) | 向同事追问的规则与终止条件 |
 | [references/messages.md](references/messages.md) | 所有消息的发送命令格式与模板（白名单只放行固定写法） |
 | [references/req-doc-template.md](references/req-doc-template.md) | 需求分析文档模板 |
-| [references/tripo-studio-dev/SKILL.md](references/tripo-studio-dev/SKILL.md) | tripo-studio 的 dev 五阶段工作流（原样复制，见下文“技术方案与开发”） |
+| [references/dev/SKILL.md](references/dev/SKILL.md) | dev 五阶段工作流（复制自全局 dev，所有项目通用，见下文“技术方案与开发”） |
 
 `lark-shared` 的身份与安全规则同样适用：需要时用 `lark-cli skills read lark-shared` 查阅。
 
@@ -130,16 +130,19 @@ description: 飞书需求到开发的后台工作流：监听我直接发给机�
 
 只在 prompt 明确说“对需求 R-xxx 执行开发阶段”时进行。poll.sh 已校验：确认消息确实是我本人在机器人私聊里发的，且项目工作区干净，或只有该需求上次开发留下的改动（返修 / 重试时在这些改动上继续，不要撤销重来）。
 
-1. 按 tripo-studio dev 流程执行 **spec → ticket → implement → review**，实施授权来自 `state.json.confirmation`（把我的原话及消息位置写进任务 `status.md` 的“有效确认与授权”）。
+1. 按下文“技术方案与开发”的 dev 流程执行 **spec → ticket → implement → review**。实施授权来自 `state.json.confirmation`（把我的原话及消息位置写进任务 `status.md` 的“有效确认与授权”）。
 2. 测试：至少运行与改动相关的单元测试，以及 `pnpm lint`、`pnpm typecheck`（其他项目用该仓库自己的测试和检查命令；按改动范围取舍并在验收消息中说明未运行项）。
 3. 严守仓库规则：不提交、不推送、不切换分支、不建 worktree、不 reset / stash / restore，不改范围外文件。
 4. 按 [messages.md](references/messages.md#给我请验收) 私聊我验收：改了什么、`git diff --stat`、测试结果、review 发现与处理、限制与未完成项。状态改为 `awaiting_acceptance`。
 5. 遇到需要我决定的问题（范围或设计变化、连续修复失败）→ 私聊我说明，状态改为 `blocked`，写明原因。
 
-## 技术方案与开发：使用 tripo-studio dev 流程
+## 技术方案与开发：使用 dev 流程
 
-技术方案（含设计）与开发**完全使用** tripo-studio 的 dev 工作流，不使用酷酷编程（kuku-coding）的任何阶段。
-[references/tripo-studio-dev/](references/tripo-studio-dev/) 是从 `<repo>/.agents/skills/dev/` 原样复制的，其中的相对链接**以仓库内 `<repo>/.agents/skills/dev/` 为基准**解析（例如 `../../../AGENTS.md` 指 `<repo>/AGENTS.md`）。所有阶段 Skill（grill-with-docs、to-spec、to-tickets、implement、code-review、ponytail）都读取仓库内的版本。
+**所有项目、所有需求**的技术方案（含设计）与开发都使用 [references/dev/SKILL.md](references/dev/SKILL.md)（复制自全局 dev），不使用酷酷编程（kuku-coding）的任何阶段。
+
+- 先完整读取 `references/dev/SKILL.md`，按它的规则执行。它的“任务输入”（`$ARGUMENTS`）就是该需求：`requirement.md`、`context.md` 和已有决定。
+- 它规定：项目仓库自带 `.agents/skills/dev/SKILL.md`（或 `.claude/skills/dev/SKILL.md`）时改用仓库版本，阶段文件也用仓库的（项目列表里标“仓库 dev”）。仓库版本里的相对链接以它在仓库中的位置为基准解析。
+- 没有仓库版本时（标“全局 dev”），阶段执行器用 `references/dev/references/stages/` 下的文件。
 
 在本工作流中，dev 流程里的“用户”这样对应：
 
@@ -150,12 +153,7 @@ description: 飞书需求到开发的后台工作流：监听我直接发给机�
 
 - design 阶段只做 grill，按 dev 规则“用户仅要求方案时完成相应设计工作”，不进入实施。
 - grill 的推进条件“获用户确认”= 我回复确认；在那之前方案状态为“待确认”。
-- 任务目录用 `<repo>/.scratch/tasks/<R-编号>-<slug>/`，并把路径写入 `state.json.task_dir`。
-
-### 没有 dev 流程的项目（项目列表里标“通用”）
-
-先读该仓库的 `AGENTS.md` / `CLAUDE.md` 并遵守，再按同样的顺序做：查代码、写 `design.md` → 等我确认 → 实现 → 测试 → 自查 diff。
-任务目录用 `<state_dir>/reqs/<R-编号>/task/`。确认、授权和安全规则与 dev 流程完全相同。
+- 任务目录用 `<repo>/.scratch/tasks/<R-编号>-<slug>/`，并把路径写入 `state.json.task_dir`。已有 `task_dir` 的需求沿用原位置，不搬迁。
 
 ## 安全红线
 

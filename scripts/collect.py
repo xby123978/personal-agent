@@ -100,7 +100,8 @@ def projects():
         if any(p["name"] == name for p in out):
             name = os.path.basename(os.path.dirname(path)) + "/" + name
         seen.add(path)
-        flow = "dev" if os.path.exists(path + "/.agents/skills/dev/SKILL.md") else "通用"
+        own = any(os.path.exists(path + d + "/skills/dev/SKILL.md") for d in ("/.agents", "/.claude"))
+        flow = "仓库 dev" if own else "全局 dev"
         out.append({"name": name, "path": path, "flow": flow})
 
     for p in CFG.get("projects", []):

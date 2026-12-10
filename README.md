@@ -17,4 +17,4 @@ cp config.example.json config.json   # 填入自己的信息
 
 `allow` 是白名单：写人名、`群:群名`，或用 `all` 放开给所有人。
 
-仓库不含个人配置、项目索引（`references/projects.md`）和公司内部的开发流程（`references/tripo-studio-dev/`），需要时自行补充。
+仓库不含个人配置和项目索引（`references/projects.md`），需要时自行补充。开发流程见 `references/dev/`。
