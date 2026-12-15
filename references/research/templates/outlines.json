@@ -1,0 +1,44 @@
+{
+  "ai-method": [
+    ["引言", "Introduction"], ["相关工作", "Related Work"], ["问题定义", "Problem Formulation"],
+    ["方法", "Method"], ["实验", "Experiments"], ["消融与误差分析", "Ablations and Error Analysis"],
+    ["讨论与局限", "Discussion and Limitations"], ["结论", "Conclusion"]
+  ],
+  "ai-application": [
+    ["引言", "Introduction"], ["应用场景与相关工作", "Application Context and Related Work"],
+    ["任务定义与数据", "Task and Data"], ["模型与实现", "Models and Implementation"],
+    ["实验与结果", "Experiments and Results"], ["应用价值、风险与局限", "Practical Implications, Risks and Limitations"], ["结论", "Conclusion"]
+  ],
+  "management": [
+    ["引言", "Introduction"], ["理论基础与假设", "Theory and Hypotheses"], ["研究设计与识别策略", "Research Design and Identification"],
+    ["样本与测量", "Sample and Measures"], ["实证结果", "Empirical Results"], ["稳健性分析", "Robustness Checks"],
+    ["理论贡献、管理启示与局限", "Implications and Limitations"], ["结论", "Conclusion"]
+  ],
+  "optimization": [
+    ["引言", "Introduction"], ["相关工作", "Related Work"], ["问题描述与假设", "Problem and Assumptions"],
+    ["数学模型", "Mathematical Formulation"], ["求解算法", "Solution Method"], ["数值实验与灵敏度分析", "Computational Experiments and Sensitivity Analysis"],
+    ["决策启示与局限", "Decision Implications and Limitations"], ["结论", "Conclusion"]
+  ],
+  "bigdata": [
+    ["引言", "Introduction"], ["相关工作", "Related Work"], ["数据生成与代表性", "Data Generation and Representativeness"],
+    ["清洗与数据连接", "Data Processing and Linkage"], ["分析方法", "Methods"], ["结果与稳健性", "Results and Robustness"],
+    ["讨论、隐私与局限", "Discussion, Privacy and Limitations"], ["结论", "Conclusion"]
+  ],
+  "review": [
+    ["引言与综述问题", "Introduction and Review Questions"], ["检索策略与纳入标准", "Search Strategy and Eligibility"],
+    ["筛选与质量评价", "Selection and Quality Assessment"], ["证据综合与分歧", "Evidence Synthesis and Disagreements"],
+    ["研究空白与局限", "Research Gaps and Limitations"], ["结论与展望", "Conclusion and Future Research"]
+  ],
+  "qualitative": [
+    ["引言", "Introduction"], ["理论视角与相关工作", "Theoretical Perspective and Related Work"], ["情境、取样与资料", "Context, Sampling and Materials"],
+    ["分析方法与研究者反思", "Analysis and Reflexivity"], ["主题与反例", "Themes and Counterexamples"], ["讨论与局限", "Discussion and Limitations"], ["结论", "Conclusion"]
+  ],
+  "theory": [
+    ["引言", "Introduction"], ["相关工作", "Related Work"], ["定义与假设", "Definitions and Assumptions"], ["主要命题", "Main Results"],
+    ["证明", "Proofs"], ["边界条件与局限", "Boundary Conditions and Limitations"], ["结论", "Conclusion"]
+  ],
+  "empirical": [
+    ["引言", "Introduction"], ["相关工作", "Related Work"], ["研究设计", "Research Design"], ["数据", "Data"], ["分析方法", "Methods"],
+    ["结果", "Results"], ["讨论与局限", "Discussion and Limitations"], ["结论", "Conclusion"]
+  ]
+}
