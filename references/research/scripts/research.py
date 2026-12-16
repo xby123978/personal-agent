@@ -7,11 +7,15 @@
   init         建任务目录骨架：--domain ai,ms,bigdata  [--format md|tex] [--outline 类型]
   doctor       检查当前解释器的 PDF 提取能力，无需任务目录
   source       登记原文：<引用键> sources/<文件> --version <阅读版本>
-  stamp        登记结果 / 图的来源：<文件> --script <脚本> [--inputs 路径 ...] --command 命令 [--seed 种子]
-  prov         检查 results/ 与 figures/ 的来源登记：脚本和输入在出结果后有没有变
+  run          执行实验：--script <脚本> [--inputs ...] [--outputs ...] -- <命令>，只登记本次生成的文件
+  stamp        登记外部运行结果：<文件> --script <脚本> --command 命令 --note 说明 --log 日志
+  prov         检查结果、图和上游数据的运行记录：脚本和输入在出结果后有没有变
   render       把 paper/paper.src.* 中的 {{r:文件.键|格式}} 换成结果值，生成 paper/paper.*
   audit        找出论文源文件里既不是占位符、也没登记来源的数字
   cite         检查元数据、预印本发表情况和每条摘录与本地原文的匹配
+  excerpt      显示某引用键每条摘录在原文中的前后文，供核对是否断章取义
+  search       在已登记原文中按关键词定位段落，不必整篇读入
+  checklist    按计划领域生成审稿报告第 4、5 节的检查表
   fingerprint  打印论文 + 证据的当前指纹（审稿报告必须写这个值）
   seal         记录已由用户确认的计划版本，不代替用户确认
   gate         按 plan.md 中的交付类型检查材料
@@ -24,7 +28,12 @@ import functools
 import hashlib
 import html
 import json
+import math
+import os
+import platform
 import re
+import shlex
+import subprocess
 import sys
 import time
 import unicodedata
@@ -37,9 +46,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 if __package__:
-    from .source_text import check_quote, extract_pages, pdf_environment
+    from .source_text import check_quote, extract_pages, locate, normalize, pdf_environment, use_text, window
 else:
-    from source_text import check_quote, extract_pages, pdf_environment
+    from source_text import check_quote, extract_pages, locate, normalize, pdf_environment, use_text, window
 
 SKILL = Path(__file__).resolve().parent.parent
 DOMAINS = {"ai": "人工智能", "ms": "管理科学", "bigdata": "大数据"}
@@ -49,7 +58,7 @@ METHODS = ("quantitative", "qualitative", "theory")
 UA = "research-skill-citecheck/1.0 (python-urllib)"
 VERIFY_VERSION = 4
 DIRS = ["lit", "sources", "evidence", "data/raw", "data/processed", "code",
-        "results", "figures", "paper", "review"]
+        "results", "figures", "paper", "review", "runs"]
 
 
 # ---------------------------------------------------------------- 通用
@@ -188,11 +197,194 @@ def cmd_init(a):
     print(json.dumps({"task": str(t), "domains": domains, "created": made}, ensure_ascii=False, indent=2))
 
 
-# ---------------------------------------------------------------- stamp / prov
+# ---------------------------------------------------------------- run / stamp / prov
+
+OUTPUT_AREAS = ("results", "figures", "data/processed")
+JUNK = {"无", "暂无", "待定", "待补", "略", "-", "—", "tbd", "todo", "n/a", "na", "同上", "见上", "同前", "不适用"}
+
+
+def filled(value, minimum=1):
+    """非空、非占位；“不适用”须带理由。"""
+    text = re.sub(r"\s+", " ", str(value or "")).strip().strip("。.;；")
+    if text.casefold() in JUNK or re.fullmatch(r"<[^<>]*>", text):
+        return False
+    if text.startswith("不适用"):
+        return len(re.sub(r"^不适用\s*[:：（(]?\s*", "", text)) >= max(minimum, 4)
+    return len(text) >= minimum
+
+
+def task_rel(t, path):
+    try:
+        return Path(path).resolve().relative_to(t.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def is_result_file(rel):
+    parts = (rel or "").split("/")
+    return len(parts) == 2 and parts[0] == "results" and parts[1].endswith(".json")
+
 
 def result_digest(data):
     payload = {key: value for key, value in data.items() if key != "_meta"}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def output_state(t):
+    state = {}
+    for area in OUTPUT_AREAS:
+        root = t / area
+        if not root.is_dir():
+            continue
+        for f in root.rglob("*"):
+            if f.is_file() and f.name != ".DS_Store" and "__pycache__" not in f.parts and not f.name.endswith(".meta.json"):
+                info = f.stat()
+                state[f.relative_to(t).as_posix()] = (info.st_mtime_ns, info.st_size)
+    return state
+
+
+def script_path(t, script):
+    path = resolve(t, script)
+    if not path.is_file() or (t / "code").resolve() not in path.resolve().parents:
+        fail(f"生成脚本必须位于 code/ 下：{path}")
+    return path
+
+
+def input_records(t, inputs):
+    records = []
+    for item in inputs or []:
+        path = resolve(t, item)
+        if not path.exists():
+            fail(f"找不到输入：{path}")
+        records.append({"path": item, "sha256": hash_path(path)})
+    return records
+
+
+def write_result_meta(path, meta):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("结果 JSON 顶层必须是对象")
+    data.pop("_meta", None)
+    data["_meta"] = dict(meta, output_sha256=result_digest(data))
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return data["_meta"]["output_sha256"]
+
+
+def write_figure_meta(path, meta):
+    digest = hash_path(path)
+    path.with_name(path.name + ".meta.json").write_text(
+        json.dumps({"_meta": meta, "output_sha256": digest}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return digest
+
+
+def hardcoded(script, data, label):
+    """结果中的小数原样出现在脚本里时提醒，config 不计。"""
+    try:
+        code = script.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    found = []
+
+    def walk(value, path):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if path or key not in ("config", "_meta"):
+                    walk(item, path + [str(key)])
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, path + [str(index)])
+        elif isinstance(value, float) and math.isfinite(value) and not value.is_integer():
+            for text in dict.fromkeys((repr(value), f"{value:g}")):
+                if re.search(rf"(?<![\w.]){re.escape(text)}(?![\w.])", code):
+                    found.append(f"{label} 的 {'.'.join(path)} = {text} 原样出现在脚本 {script.name} 中，请确认不是写死的结果")
+                    break
+
+    walk(data, [])
+    return found
+
+
+def cmd_run(a):
+    t = load_task(a.task)
+    argv = list(a.argv or [])
+    if len(argv) == 1 and " " in argv[0]:
+        argv = shlex.split(argv[0])
+    if not argv:
+        fail("请在 -- 之后写实际执行的命令，例如：-- python3 code/train.py")
+    script = script_path(t, a.script)
+    if not any(resolve(t, token).resolve() == script.resolve() for token in argv if not token.startswith("-")):
+        fail(f"命令中没有调用登记的脚本 {a.script}")
+    inputs = input_records(t, a.inputs)
+    wanted = set()
+    for item in a.outputs or []:
+        rel = task_rel(t, resolve(t, item))
+        if not rel or not rel.startswith(tuple(f"{area}/" for area in OUTPUT_AREAS)):
+            fail("--outputs 只能是 results/、figures/ 或 data/processed/ 下的文件")
+        wanted.add(rel)
+    runs = t / "runs"
+    runs.mkdir(exist_ok=True)
+    run_id = datetime.now().strftime("%Y%m%dT%H%M%S%f")[:-3] + "-" + os.urandom(3).hex()
+    log = runs / f"{run_id}.log"
+    record = {"id": run_id, "script": task_rel(t, script), "script_sha256": hash_path(script), "inputs": inputs,
+              "argv": argv, "command": shlex.join(argv), "seed": a.seed, "plan_sha256": hash_path(t / "plan.md"),
+              "python": sys.version.split()[0], "platform": platform.platform(), "started": now()}
+    if (t / "code/ENV.md").is_file():
+        record["env_sha256"] = hash_path(t / "code/ENV.md")
+    before, clock = output_state(t), time.monotonic()
+    with open(log, "wb") as handle:
+        try:
+            code = subprocess.run(argv, cwd=t, stdout=handle, stderr=subprocess.STDOUT, timeout=a.timeout).returncode
+        except OSError as error:
+            handle.write(f"\n[research run] 无法启动命令：{error}\n".encode())
+            code = 127
+        except subprocess.TimeoutExpired:
+            handle.write(f"\n[research run] 超过 {a.timeout} 秒，已终止\n".encode())
+            code = "timeout"
+    after = output_state(t)
+    changed = sorted(rel for rel, state in after.items() if before.get(rel) != state)
+    record.update(finished=now(), seconds=round(time.monotonic() - clock, 3), exit_code=code,
+                  removed=sorted(set(before) - set(after)), outputs=[], warnings=[])
+    problems = []
+    if code != 0:
+        problems.append(f"命令退出码 {code}")
+    elif not changed:
+        problems.append("本次运行没有生成或更新 results/、figures/ 或 data/processed/ 下的任何文件")
+    elif wanted - set(changed):
+        problems.append("指定输出没有由本次运行生成：" + ", ".join(sorted(wanted - set(changed))))
+    parsed = {}
+    for rel in changed if not problems else []:
+        if is_result_file(rel):
+            try:
+                parsed[rel] = json.loads((t / rel).read_text(encoding="utf-8"))
+                if not isinstance(parsed[rel], dict):
+                    raise ValueError("顶层不是对象")
+            except ValueError as error:
+                problems.append(f"{rel} 不是合法的结果 JSON（{error}）")
+    if problems:
+        record.update(status="failed", problems=problems, touched=changed)
+    else:
+        meta = {key: record[key] for key in ("script", "script_sha256", "inputs", "command", "seed")}
+        meta.update(run=run_id, created=record["finished"])
+        for rel in changed:
+            if is_result_file(rel):
+                kind, digest = "result", write_result_meta(t / rel, meta)
+                record["warnings"] += hardcoded(script, parsed[rel], rel)
+            elif rel.startswith("figures/"):
+                kind, digest = "figure", write_figure_meta(t / rel, meta)
+            else:
+                kind, digest = "data", hash_path(t / rel)
+            record["outputs"].append({"path": rel, "kind": kind, "sha256": digest})
+        record["status"] = "ok"
+    record.update(log=f"runs/{log.name}", log_sha256=hash_path(log))
+    (runs / f"{run_id}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if problems:
+        tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+        report(f"运行 {run_id} 失败，没有登记任何输出", False,
+               problems + (["日志末尾："] + tail if tail else []) +
+               [f"运行记录保留在 runs/{run_id}.json，请在 log.md 记录这次失败"])
+        sys.exit(1)
+    report(f"运行 {run_id} 成功，登记 {len(record['outputs'])} 个输出", True,
+           [f"{o['kind']}：{o['path']}" for o in record["outputs"]] + [f"[提醒] {w}" for w in record["warnings"]] +
+           ([] if inputs else ["[提醒] 未登记任何输入，数据或配置变化将无法追踪"]))
 
 
 def cmd_stamp(a):
@@ -200,40 +392,23 @@ def cmd_stamp(a):
     f = resolve(t, a.file).resolve()
     if not f.is_file():
         fail(f"找不到输出文件：{f}")
+    rel = task_rel(t, f)
+    if not (is_result_file(rel) or (rel or "").startswith("figures/")):
+        fail("只能登记 results/ 顶层 JSON 或 figures/ 下的文件")
+    script = script_path(t, a.script)
+    if not filled(a.command, 2) or not filled(a.note, 8):
+        fail("外部运行须用 --command 写实际命令，用 --note 写运行位置、作业号和时间（至少 8 个字）")
+    log = resolve(t, a.log).resolve()
+    if not task_rel(t, log) or not log.is_file() or not log.stat().st_size:
+        fail("--log 须是任务目录内非空的运行日志，例如 runs/external/<作业号>.log")
+    meta = {"mode": "external", "script": task_rel(t, script), "script_sha256": hash_path(script),
+            "inputs": input_records(t, a.inputs), "command": a.command, "seed": a.seed, "note": a.note.strip(),
+            "log": task_rel(t, log), "log_sha256": hash_path(log), "created": now()}
     try:
-        area = f.relative_to(t).parts[0]
-    except ValueError:
-        area = ""
-    if area not in ("results", "figures"):
-        fail("只能登记任务目录 results/ 或 figures/ 下的文件")
-    script = resolve(t, a.script)
-    if not script.is_file() or (t / "code").resolve() not in script.resolve().parents:
-        fail(f"生成脚本必须位于 code/ 下：{script}")
-    if not a.command.strip():
-        fail("请用 --command 登记实际运行命令")
-    inputs = []
-    for i in a.inputs or []:
-        p = resolve(t, i)
-        if not p.exists():
-            fail(f"找不到输入：{p}")
-        inputs.append({"path": i, "sha256": hash_path(p)})
-    meta = {"script": a.script, "script_sha256": hash_path(script), "inputs": inputs,
-            "command": a.command or "", "seed": a.seed, "created": now()}
-    rel = f.relative_to(t)
-    if area == "results":
-        if f.suffix != ".json" or f.parent != t / "results":
-            fail("results/ 顶层只登记 JSON 结果文件")
-        data = json.loads(f.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            fail("结果 JSON 顶层必须是对象")
-        meta["output_sha256"] = result_digest(data)
-        data["_meta"] = meta
-        f.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    else:
-        side = f.with_name(f.name + ".meta.json")
-        side.write_text(json.dumps({"_meta": meta, "output_sha256": hash_path(f)},
-                                   ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"已登记 {rel}（脚本 {a.script}，输入 {len(inputs)} 个）")
+        write_result_meta(f, meta) if is_result_file(rel) else write_figure_meta(f, meta)
+    except ValueError as error:
+        fail(f"{rel}：{error}")
+    print(f"已登记外部运行结果 {rel}。它不是本地执行的结果，gate 会单列，审稿报告须逐个核对运行日志")
 
 
 def check_meta(t, meta, label):
@@ -246,7 +421,7 @@ def check_meta(t, meta, label):
     elif (t / "code").resolve() not in s.resolve().parents:
         errs.append(f"{label}：生成脚本不在 code/ 下")
     elif hash_path(s) != meta.get("script_sha256"):
-        errs.append(f"{label}：脚本 {meta['script']} 在出结果后被改过，需重跑并重新 stamp")
+        errs.append(f"{label}：脚本 {meta['script']} 在出结果后被改过，需用 run 重跑")
     if not isinstance(meta.get("command"), str) or not meta["command"].strip():
         errs.append(f"{label}：未登记执行命令")
     if not isinstance(meta.get("inputs"), list):
@@ -259,34 +434,143 @@ def check_meta(t, meta, label):
         if not p.exists():
             errs.append(f"{label}：输入 {i.get('path')} 不存在")
         elif hash_path(p) != i.get("sha256"):
-            errs.append(f"{label}：输入 {i['path']} 在出结果后变了，需重跑并重新 stamp")
+            errs.append(f"{label}：输入 {i['path']} 在出结果后变了，需用 run 重跑")
     return errs
 
 
-def check_prov(t):
+def load_run(t, run_id):
+    if not isinstance(run_id, str) or not re.fullmatch(r"[\w\-]+", run_id):
+        return None
+    try:
+        record = json.loads((t / "runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def producers(t):
+    found = {}
+    for path in sorted((t / "runs").glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("status") == "ok" and record.get("exit_code") == 0:
+            for output in record.get("outputs") or []:
+                if isinstance(output, dict):
+                    found[(output.get("path"), output.get("sha256"))] = record
+    return found
+
+
+def check_log(t, meta, label):
+    log = resolve(t, str(meta.get("log") or ""))
+    if not meta.get("log") or not log.is_file() or hash_path(log) != meta.get("log_sha256"):
+        return [f"{label}：运行日志 {meta.get('log')} 缺失或在登记后被修改"]
+    return []
+
+
+def file_digest(t, rel):
+    path = t / rel
+    if not is_result_file(rel):
+        return hash_path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return result_digest(data) if isinstance(data, dict) else None
+
+
+def lineage(t, inputs, label, made, seen):
+    """沿运行记录追到原始数据：results/ 和 data/processed/ 下的输入必须由成功的 run 生成。"""
+    errs = []
+    for item in inputs if isinstance(inputs, list) else []:
+        if not isinstance(item, dict):
+            continue
+        path = resolve(t, str(item.get("path") or ""))
+        files = sorted(x for x in path.rglob("*") if x.is_file()) if path.is_dir() else [path]
+        for file in files:
+            rel = task_rel(t, file)
+            if (not rel or not rel.startswith(("data/processed/", "results/")) or not file.is_file()
+                    or file.name.endswith(".meta.json") or file.name == ".DS_Store" or "__pycache__" in file.parts):
+                continue
+            digest = file_digest(t, rel)
+            if (rel, digest) in seen:
+                continue
+            seen.add((rel, digest))
+            record = made.get((rel, digest))
+            if record is None:
+                try:
+                    meta = json.loads(file.read_text(encoding="utf-8")).get("_meta") if is_result_file(rel) else None
+                except (ValueError, AttributeError):
+                    meta = None
+                if isinstance(meta, dict) and meta.get("mode") == "external":
+                    continue
+                errs.append(f"{label}：上游输入 {rel} 没有对应的 run 生成记录，或生成后被改动，请用 run 从原始数据重新生成")
+                continue
+            upstream = f"{label} ← {rel}（运行 {record.get('id')}）"
+            errs += check_meta(t, record, upstream) + check_log(t, record, upstream)
+            errs += lineage(t, record.get("inputs"), upstream, made, seen)
+    return errs
+
+
+def check_output(t, meta, rel, digest, context, warnings, data=None):
+    made, sealed, log_text = context
+    if not isinstance(meta, dict):
+        return [f"{rel}：_meta 格式不对"]
+    if meta.get("mode") == "external":
+        errs = check_meta(t, meta, rel) + check_log(t, meta, rel) + lineage(t, meta.get("inputs"), rel, made, set())
+        if not filled(meta.get("note"), 8):
+            errs.append(f"{rel}：外部运行缺少运行位置和作业说明")
+        if warnings is not None:
+            warnings.append(f"[外部运行] {rel}：{meta.get('note')}。未在本地执行，审稿须核对日志 {meta.get('log')}")
+        return errs
+    if not meta.get("run"):
+        return [f"{rel}：旧版登记，没有运行记录。用 run 重新生成；只能在外部运行的用 stamp --note --log 登记"]
+    record = load_run(t, meta["run"])
+    if record is None:
+        return [f"{rel}：运行记录 runs/{meta['run']}.json 缺失或损坏"]
+    if record.get("status") != "ok" or record.get("exit_code") != 0:
+        return [f"{rel}：运行 {meta['run']} 未成功，结果不能使用"]
+    if not any(isinstance(o, dict) and o.get("path") == rel and o.get("sha256") == digest for o in record.get("outputs") or []):
+        return [f"{rel}：内容与运行 {meta['run']} 的输出记录不符，可能在运行后被修改，请用 run 重跑"]
+    errs = check_meta(t, record, rel) + check_log(t, record, rel) + lineage(t, record.get("inputs"), rel, made, set())
+    if sealed and record.get("plan_sha256") != sealed and rel not in log_text:
+        errs.append(f"{rel}：运行时的计划版本与当前锁定版本不同。按新计划重跑，或在 log.md 写明 {rel} 可沿用的理由")
+    if warnings is not None and data is not None:
+        warnings.extend("[提醒] " + w for w in hardcoded(resolve(t, str(record.get("script"))), data, rel))
+    return errs
+
+
+def check_prov(t, warnings=None):
     errs, n = [], 0
+    seal = t / "evidence/plan.sha256"
+    log = t / "log.md"
+    context = (producers(t), seal.read_text().strip() if seal.is_file() else None,
+               log.read_text(encoding="utf-8") if log.is_file() else "")
     for f in sorted((t / "results").glob("*.json")):
         n += 1
+        rel = f"results/{f.name}"
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
         except ValueError as e:
-            errs.append(f"results/{f.name}：不是合法 JSON（{e}）")
+            errs.append(f"{rel}：不是合法 JSON（{e}）")
             continue
         if not isinstance(data, dict) or "_meta" not in data:
-            errs.append(f"results/{f.name}：没有来源登记（用 stamp 登记）")
+            errs.append(f"{rel}：没有来源登记（用 run 生成）")
             continue
-        errs += check_meta(t, data["_meta"], f"results/{f.name}")
-        if isinstance(data["_meta"], dict) and data["_meta"].get("output_sha256") != result_digest(data):
-            errs.append(f"results/{f.name}：缺少结果摘要或内容已变，请重跑后重新 stamp")
+        if not isinstance(data["_meta"], dict) or data["_meta"].get("output_sha256") != result_digest(data):
+            errs.append(f"{rel}：缺少结果摘要或内容已变，请用 run 重跑")
+            continue
+        errs += check_output(t, data["_meta"], rel, result_digest(data), context, warnings, data)
     if (t / "figures").is_dir():
         for f in sorted((t / "figures").rglob("*")):
             if not f.is_file() or f.name.startswith(".") or f.name.endswith(".meta.json"):
                 continue
             n += 1
-            rel = f.relative_to(t)
+            rel = f.relative_to(t).as_posix()
             side = f.with_name(f.name + ".meta.json")
             if not side.is_file():
-                errs.append(f"{rel}：没有来源登记（用 stamp 登记）")
+                errs.append(f"{rel}：没有来源登记（用 run 生成）")
                 continue
             try:
                 sm = json.loads(side.read_text(encoding="utf-8"))
@@ -296,15 +580,36 @@ def check_prov(t):
                 errs.append(f"{side.name}：登记文件损坏（{error}）")
                 continue
             if hash_path(f) != sm.get("output_sha256"):
-                errs.append(f"{rel}：图在登记后被替换或修改，需用脚本重新生成并 stamp")
-            errs += check_meta(t, sm.get("_meta"), str(rel))
+                errs.append(f"{rel}：图在登记后被替换或修改，需用 run 重新生成")
+                continue
+            errs += check_output(t, sm.get("_meta"), rel, hash_path(f), context, warnings)
     return errs, n
+
+
+def external_outputs(t):
+    found = []
+    for f in sorted((t / "results").glob("*.json")):
+        try:
+            meta = json.loads(f.read_text(encoding="utf-8")).get("_meta")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(meta, dict) and meta.get("mode") == "external":
+            found.append(f"results/{f.name}")
+    for side in sorted((t / "figures").rglob("*.meta.json")) if (t / "figures").is_dir() else []:
+        try:
+            meta = json.loads(side.read_text(encoding="utf-8")).get("_meta")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(meta, dict) and meta.get("mode") == "external":
+            found.append(side.with_name(side.name[:-len(".meta.json")]).relative_to(t).as_posix())
+    return found
 
 
 def cmd_prov(a):
     t = load_task(a.task)
-    errs, n = check_prov(t)
-    report(f"来源登记（{n} 个结果 / 图）", not errs, errs)
+    warnings = []
+    errs, n = check_prov(t, warnings)
+    report(f"来源登记（{n} 个结果 / 图）", not errs, errs + warnings)
     sys.exit(1 if errs else 0)
 
 
@@ -449,13 +754,16 @@ def audit_mask(text, ext, warnings=None):
     for year_pattern in YEARS:
         text = mask(text, year_pattern, re.I | re.M)
 
+    found = []
+
     def advisory(match):
-        if warnings is not None:
-            number = line_of(text, match.start())
-            warnings.append(f"[提醒] 第 {number} 行「{match[0]}」若为实际数量，请核对来源")
+        found.append(f"第 {line_of(text, match.start())} 行「{match[0]}」")
         return blank(match[0])
 
-    return ADVISORY_COUNT.sub(advisory, text)
+    text = ADVISORY_COUNT.sub(advisory, text)
+    if found and warnings is not None:
+        warnings.append("[提醒] 以下叙述若指实际数量，请核对来源：" + "、".join(found))
+    return text
 
 
 def norm_num(s):
@@ -477,8 +785,25 @@ def load_allow(t):
             if not isinstance(e, dict) or e.get("literal") is None or not str(e["literal"]).strip() or not str(e.get("source") or "").strip():
                 errs.append(f"numbers-allow.jsonl 第 {i} 行缺 literal 或 source")
                 continue
+            if "line" in e and (type(e["line"]) is not int or e["line"] < 1):
+                errs.append(f"numbers-allow.jsonl 第 {i} 行 line 须是从 1 开始的行号")
+                continue
+            if "line" not in e and not str(e.get("context") or "").strip():
+                errs.append(f"numbers-allow.jsonl 第 {i} 行须用 line 或 context 限定位置，不能对全文放行")
+                continue
             allow.append(e)
     return allow, errs
+
+
+def allowed(entry, literal, number, raw_line, span, repeats):
+    """例外只覆盖指定位置：context 须包住这个数字；只写 line 时该行不能有同值数字。"""
+    if norm_num(str(entry["literal"])) != literal or entry.get("line", number) != number:
+        return False
+    context = str(entry.get("context") or "")
+    if context:
+        return any(start <= span[0] and start + len(context) >= span[1]
+                   for start in (m.start() for m in re.finditer(re.escape(context), raw_line)))
+    return repeats == 1
 
 
 def check_audit(t, warnings=None):
@@ -491,12 +816,13 @@ def check_audit(t, warnings=None):
     raw_lines = raw.splitlines()
     found = 0
     for ln, line in enumerate(masked.splitlines(), 1):
-        for m in NUM.finditer(line):
+        matches = list(NUM.finditer(line))
+        for m in matches:
             lit = norm_num(m.group(0))
             found += 1
             ctx = raw_lines[ln - 1] if ln - 1 < len(raw_lines) else ""
-            ok = any(norm_num(str(e["literal"])) == lit and e.get("line", ln) == ln
-                     and (not e.get("context") or e["context"] in ctx) for e in allow)
+            repeats = sum(norm_num(other.group(0)) == lit for other in matches)
+            ok = any(allowed(e, lit, ln, ctx, m.span(), repeats) for e in allow)
             if not ok:
                 snippet = ctx.strip()
                 snippet = snippet if len(snippet) <= 90 else snippet[:87] + "…"
@@ -509,7 +835,8 @@ def cmd_audit(a):
     warnings = []
     errs, n = check_audit(t, warnings)
     report(f"数字来源审计（源文件中 {n} 个字面数字）", not errs,
-           errs + warnings + (["→ 结果数字改成 {{r:文件.键|格式}}；确属参数 / 常数 / 文献数字的，登记到 evidence/numbers-allow.jsonl 并写来源"] if errs else []))
+           errs + warnings + (["→ 结果数字改成 {{r:文件.键|格式}}；确属参数 / 常数 / 文献数字的，登记到 evidence/numbers-allow.jsonl，"
+                               "写来源，并用包含该数字的原文片段 context 或 line 限定位置"] if errs else []))
     sys.exit(1 if errs else 0)
 
 
@@ -1044,7 +1371,7 @@ def check_sources(task, records, keys, bib, claims):
             errors.append(f"{key}：原文提取失败，请检查文件或依赖（{error}）")
             continue
         for claim in claims[key]:
-            label = f"{key} 第 {claim.get('use', 1)} 次引用（{record['version']}，{claim['where']}）"
+            label = f"{key} 第 {use_text(claim)} 次引用（{record['version']}，{claim['where']}）"
             if (path.suffix.lower() == '.pdf' or len(pages) > 1) and 'page' not in claim:
                 errors.append(f"{label}：需填写物理页码 page，从 1 开始")
                 continue
@@ -1092,9 +1419,7 @@ def check_cite(t, offline=False, refresh=False, scope="paper"):
         if k not in bib:
             where = f"第 {locations[0]} 行" if locations else "文献矩阵"
             errs.append(f"{k}：{where}引用了它，refs.bib 里没有")
-    for k in bib:
-        if k not in keys:
-            warns.append(f"{k}：在 refs.bib 里但不在本次核验范围")
+    grouped = {"outside": [k for k in bib if k not in keys], "abstract": [], "stray": [], "manual": []}
 
     claims = {}
     cp = t / "evidence" / "cite-claims.jsonl"
@@ -1117,8 +1442,8 @@ def check_cite(t, offline=False, refresh=False, scope="paper"):
             if c["read"] not in ("fulltext", "abstract"):
                 errs.append(f"cite-claims.jsonl 第 {i} 行 read 只能是 fulltext 或 abstract")
                 continue
-            if "use" in c and (type(c["use"]) is not int or c["use"] < 1):
-                errs.append(f"cite-claims.jsonl 第 {i} 行 use 必须是从 1 开始的引用序号")
+            if "use" in c and not valid_use(c["use"]):
+                errs.append(f"cite-claims.jsonl 第 {i} 行 use 必须是从 1 开始的引用序号，或不重复的序号列表")
                 continue
             if not isinstance(c.get("core", False), bool):
                 errs.append(f"{c['key']}：core 必须是布尔值")
@@ -1127,17 +1452,15 @@ def check_cite(t, offline=False, refresh=False, scope="paper"):
                 errs.append(f"{c['key']}：核心论点需要全文证据")
             claims.setdefault(c["key"], []).append(c)
     for k in keys:
-        uses = {claim.get("use", 1) for claim in claims.get(k, [])}
+        uses = set().union(*(uses_of(claim) for claim in claims.get(k, [])))
         for number, location in enumerate(keys[k], 1):
             if number not in uses:
                 errs.append(f"{k}：第 {location} 行第 {number} 次引用缺少对应证据（use={number}）")
         if k in bib and k not in claims:
             errs.append(f"{k}：cite-claims.jsonl 没有出处摘录（论文用它支撑什么、原文怎么说、在哪）")
         elif k in claims and all(c["read"] == "abstract" for c in claims[k]):
-            warns.append(f"{k}：只读过摘要；若支撑方法细节、具体数字或核心论点，必须读全文")
-    for k in claims:
-        if k not in keys:
-            warns.append(f"{k}：摘录不在本次核验范围")
+            grouped["abstract"].append(k)
+    grouped["stray"] = [k for k in claims if k not in keys]
 
     records = source_records(t)
     source_errors, source_warnings = check_sources(t, records, keys, bib, claims)
@@ -1167,7 +1490,7 @@ def check_cite(t, offline=False, refresh=False, scope="paper"):
                 errs.append(f"{k}：人工凭证缺失、为空或不在 sources/ 下")
             else:
                 manual_count += 1
-                warns.append(f"{k}：人工凭证 {manual}，需要逐条复核")
+                grouped["manual"].append(k)
             if arxiv_id(f) and not preprint_checked:
                 errs.append(f"{k}：人工凭证含 arXiv 标识，需记录正式版核查和保留预印本的理由，正式版请移除冲突的预印本标识")
             continue
@@ -1204,8 +1527,28 @@ def check_cite(t, offline=False, refresh=False, scope="paper"):
         cache_p.parent.mkdir(parents=True, exist_ok=True)
         cache_p.write_text(json.dumps(cache, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     summary = f"应查 {len(keys)} 个键，元数据匹配 {len(oks)}，人工凭证 {manual_count}，未核实 {len(keys)-len(oks)-manual_count}"
-    warns.insert(0, summary)
+    labels = {"abstract": "只读过摘要，若支撑方法细节、具体数字或核心论点必须读全文",
+              "manual": "人工凭证，审稿须逐条复核", "outside": "在 refs.bib 里但不在本次核验范围",
+              "stray": "有摘录但不在本次核验范围"}
+    warns[:0] = [summary] + [f"{labels[name]}（{len(found)} 个）：{', '.join(found)}"
+                             for name, found in grouped.items() if found]
     return errs, warns, oks
+
+
+def valid_use(use):
+    if type(use) is int:
+        return use >= 1
+    return (isinstance(use, list) and bool(use) and all(type(item) is int and item >= 1 for item in use)
+            and len(set(use)) == len(use))
+
+
+def uses_of(claim):
+    use = claim.get("use", 1)
+    return set(use) if isinstance(use, list) else {use}
+
+
+def use_set(cell):
+    return {item for item in re.split(r"[\s,，、;；]+", cell or "") if item} or {"1"}
 
 
 def cmd_cite(a):
@@ -1225,7 +1568,7 @@ def fingerprint(t):
         files.append(src)
     files += [t / "refs.bib", t / "evidence" / "cite-claims.jsonl", t / "evidence" / "numbers-allow.jsonl"]
     files += [t / name for name in ("plan.md", "evidence/plan.sha256", "evidence/sources.json", "log.md", "findings.md",
-                                   "lit", "sources", "code", "results", "figures")]
+                                   "lit", "sources", "code", "results", "figures", "runs")]
     h = hashlib.sha256()
     for f in files:
         if f.exists():
@@ -1237,11 +1580,102 @@ def cmd_fingerprint(a):
     print(fingerprint(load_task(a.task)))
 
 
+# ---------------------------------------------------------------- plan
+
+HYPOTHESIS_ID = r"[A-Za-z]{1,3}\d{1,3}[a-z]?"
+PLAN_ITEMS = {
+    "quantitative": ["研究对象", "比较对象", "主分析", "稳健性检验", "多重比较", "样本量或算力依据", "数据清洗与排除规则", "什么结果算"],
+    "qualitative": ["研究对象", "主分析", "数据清洗与排除规则"],
+    "theory": ["主分析", "什么结果算"],
+}
+PLAN_TABLES = {"quantitative": (3, 5, 6, 8), "qualitative": (3, 5, 8), "theory": (3,)}
+TABLE_NAMES = {3: "理论与假设", 5: "数据", 6: "变量与指标", 8: "效度威胁"}
+
+
+def section(text, number):
+    match = re.search(rf"^## {number}\.[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return match[1] if match else ""
+
+
+def table_rows(text):
+    return list(rows(text))[1:]
+
+
+def split_ids(cell, slash=True):
+    return [item for item in re.split(r"[\s,，、/;；]+" if slash else r"[\s,，、;；]+", cell or "") if item]
+
+
+def plan_item(text, prefix):
+    """读取“- 前缀……：内容”，包括紧随其后的缩进续行。"""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(rf"- {re.escape(prefix)}[^\n:：]*[:：](.*)$", line)
+        if match:
+            parts = [match[1].strip()]
+            for follow in lines[index + 1:]:
+                if not follow.strip() or follow.startswith(("- ", "#", "|", ">")):
+                    break
+                parts.append(follow.strip())
+            return " ".join(part for part in parts if part)
+    return None
+
+
+def hypothesis_ids(plan):
+    return [row[0] for row in table_rows(section(plan, 3))]
+
+
+def check_plan_content(plan, method):
+    errors = []
+    for prefix in dict.fromkeys(["方法及选择理由", "主分析", "领域包设计项", "正式预注册", "目标产物与范围",
+                                 *PLAN_ITEMS.get(method, [])]):
+        value = plan_item(plan, prefix)
+        if value is None:
+            errors.append(f"计划缺少“{prefix}”一项，请保留模板字段")
+        elif not filled(value, 2):
+            errors.append(f"计划未填写{prefix}（确实不适用时写“不适用：理由”）")
+    for number in PLAN_TABLES.get(method, ()):
+        data = table_rows(section(plan, number))
+        if not data:
+            errors.append(f"计划第 {number} 节{TABLE_NAMES[number]}表至少需要一行")
+        for row in data:
+            if not all(filled(cell) for cell in row):
+                errors.append(f"计划第 {number} 节“{row[0]}”行有空格或占位内容")
+    ids = hypothesis_ids(plan)
+    if [item for item in ids if not re.fullmatch(HYPOTHESIS_ID, item)]:
+        errors.append("第 3 节编号须写成 H1、P1、Q1 这类形式，供发现清单和导师要求引用")
+    if len(set(ids)) != len(ids):
+        errors.append("第 3 节编号有重复")
+    return errors
+
+
+def check_handoff(plan, ids):
+    """导师定题：原题逐字保留，每条要求对应到可检验的假设。"""
+    if "导师" not in field(plan, "任务来源"):
+        return []
+    part, errors = section(plan, 0), []
+    if not filled(plan_item(part, "原始题目"), 2):
+        errors.append("导师定题须在第 0 节逐字记录原始题目")
+    data = table_rows(part)
+    if not data:
+        errors.append("导师定题须在第 0 节逐条列出导师要求")
+    for row in data:
+        if len(row) < 6 or not all(filled(cell) for cell in row[:6]):
+            errors.append(f"导师要求 {row[0]}：原话、执行者理解、对应假设、预定检验和验收条件都要填写")
+            continue
+        if not re.fullmatch(r"R\d{1,3}", row[0]):
+            errors.append(f"导师要求 {row[0]}：编号须写成 R1、R2")
+        if not row[3].startswith("不适用"):
+            unknown = [item for item in split_ids(row[3]) if item not in ids]
+            if unknown:
+                errors.append(f"导师要求 {row[0]}：对应假设 {', '.join(unknown)} 不在第 3 节")
+    return errors
+
+
 def check_plan(t, sealing=False):
     plan = (t / "plan.md").read_text(encoding="utf-8")
-    scope = field(plan, "交付类型")
+    scope, method = field(plan, "交付类型"), field(plan, "研究方法")
     errors = []
-    if scope not in SCOPES or field(plan, "研究方法") not in METHODS:
+    if scope not in SCOPES or method not in METHODS:
         errors.append("请填写交付类型（paper/review/design）和研究方法（quantitative/qualitative/theory）")
     domains = plan_domains(t)
     if not domains or set(domains) - DOMAINS.keys():
@@ -1251,9 +1685,7 @@ def check_plan(t, sealing=False):
     if scope != "review":
         if field(plan, "状态") != "已确认" or not field(plan, "确认记录") or "用户确认后填写" in field(plan, "确认记录"):
             errors.append("缺确认状态或确认记录（版本、日期、用户原话）")
-        for item in ("方法及选择理由", "主分析"):
-            if not re.search(rf"^- {item}[:：][ \t]*\S", plan, re.M):
-                errors.append(f"计划未填写{item}")
+        errors += check_plan_content(plan, method) + check_handoff(plan, hypothesis_ids(plan))
         seal = t / "evidence/plan.sha256"
         if not sealing and (not seal.is_file() or seal.read_text().strip() != hash_path(t / "plan.md")):
             errors.append("计划未锁定或已变更，需用户确认当前版本后运行 seal")
@@ -1272,7 +1704,22 @@ def cmd_seal(a):
     print("已记录计划版本。用户确认的真实性须由执行者核实。")
 
 
-def check_manuscript(t, require_results):
+# ---------------------------------------------------------------- manuscript / trace
+
+SUPPORT = ("支持", "部分支持", "不支持", "不确定")
+
+
+def referenced_files(text, ext):
+    if ext == "md":
+        body = mask(text, r"```.*?```|~~~.*?~~~|<!--.*?-->", re.S)
+        found = re.findall(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)", body)
+        found += re.findall(r"<img\b[^>]*\bsrc=[\"']([^\"']+)", body, re.I)
+    else:
+        found = re.findall(r"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^{}]+)\}", tex_body(text))
+    return [item.strip() for item in found if not re.match(r"[a-z][a-z0-9+.-]*:", item.strip(), re.I)]
+
+
+def check_manuscript(t, require_results, notes=None):
     source = paper_src(t)
     if not source:
         return ["缺论文源文件"]
@@ -1287,14 +1734,126 @@ def check_manuscript(t, require_results):
         body = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])*(?:\{[^{}]*\})?", "", body)
     if "<论文题目>" in text or not re.search(r"[^\W\d_]", PH_LOOSE.sub("", body)):
         errors.append("论文仍是模板或缺少正文")
+    for target in referenced_files(text, source.suffix[1:]):
+        candidates = [source.parent / target]
+        if source.suffix == ".tex" and not Path(target).suffix:
+            candidates += [source.parent / (target + ext) for ext in (".pdf", ".png", ".jpg", ".jpeg", ".eps")]
+        path = next((item for item in candidates if item.is_file()), None)
+        rel = task_rel(t, path) if path else None
+        if path is None:
+            errors.append(f"正文引用的文件 {target} 不存在")
+        elif rel is None:
+            errors.append(f"正文引用的文件 {target} 不在任务目录内")
+        elif not rel.startswith("figures/") and notes is not None:
+            notes.append(f"[提醒] {target} 不在 figures/，没有来源登记；展示数据的图须由 run 生成并放在 figures/")
     if require_results:
         if not any(match[2] and not match[2].startswith(".config.") for match in PH.finditer(body)):
             errors.append("定量论文正文缺少结果占位符")
-        findings = t / "findings.md"
-        if not findings.is_file() or not any(len(row) >= 3 and row[0] != "编号" and row[1] and row[2]
-                                              for row in rows(findings.read_text(encoding="utf-8"))):
+        if not findings_rows(t):
             errors.append("findings.md 缺有结果依据的发现")
     return errors
+
+
+def findings_rows(t):
+    path = t / "findings.md"
+    if not path.is_file():
+        return []
+    return [row for row in rows(path.read_text(encoding="utf-8")) if row[0] != "编号"]
+
+
+def result_key(t, token):
+    """结果键或图路径 → (文件名, 键路径)；无法解析时返回错误文本。"""
+    if token.startswith("figures/"):
+        return ("", ()) if (t / token).is_file() else f"图 {token} 不存在"
+    if token.startswith("results/"):
+        stem, keys = Path(token).stem, []
+    else:
+        stem, *keys = token.split(".")
+    try:
+        current = json.loads((t / "results" / f"{stem}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return f"结果文件 results/{stem}.json 不存在或无法读取"
+    for key in keys:
+        if key == "_meta":
+            return "不能引用 _meta"
+        if isinstance(current, dict) and key in current:
+            current = current[key]
+        elif isinstance(current, list) and re.fullmatch(r"-?\d+", key) and -len(current) <= int(key) < len(current):
+            current = current[int(key)]
+        else:
+            return f"results/{stem}.json 中没有键 {'.'.join(keys)}"
+    return stem, tuple(keys)
+
+
+def check_trace(t):
+    """计划假设 → 发现清单 → 结果文件 → 正文占位符，逐项对上。"""
+    plan = (t / "plan.md").read_text(encoding="utf-8")
+    ids = hypothesis_ids(plan)
+    errors, info, covered, support = [], [], [], {}
+    for row in findings_rows(t):
+        label = f"发现 {row[0]}"
+        if len(row) < 7 or not all(filled(cell) for cell in row[:6]):
+            errors.append(f"{label}：发现、结果键、对应假设、支持程度和统计依据都要填写")
+            continue
+        for token in split_ids(row[2], slash=False):
+            target = result_key(t, token)
+            if isinstance(target, str):
+                errors.append(f"{label}：{target}")
+            elif target[0]:
+                covered.append(target)
+        if row[4] not in SUPPORT:
+            errors.append(f"{label}：支持程度只能是 {' / '.join(SUPPORT)}")
+        for token in split_ids(row[3]):
+            if token in ids:
+                support.setdefault(token, []).append(f"{row[4]}（{row[0]}）")
+            elif "探索" not in token:
+                errors.append(f"{label}：对应假设 {token} 不在计划第 3 节（计划外分析写“探索性”）")
+    log = t / "log.md"
+    skipped = [" ".join(row) for row in rows(log.read_text(encoding="utf-8"))
+               if len(row) > 1 and "未执行" in row[1]] if log.is_file() else []
+    for item in ids:
+        if item in support:
+            continue
+        if any(re.search(rf"(?<![A-Za-z0-9]){re.escape(item)}(?![A-Za-z0-9])", line) for line in skipped):
+            support[item] = ["未执行（见 log.md）"]
+            info.append(f"[提醒] {item} 未执行，论文和交付报告须说明原因及其对结论的影响")
+        else:
+            errors.append(f"{item}：计划中的假设在 findings.md 没有结论，也没有在 log.md 以“未执行”类型记录原因")
+    source = paper_src(t)
+    if source:
+        for match in PH.finditer(source.read_text(encoding="utf-8")):
+            keys = tuple(item for item in match[2].split(".") if item)
+            if keys[:1] == ("config",):
+                continue
+            if not any(stem == match[1] and keys[:len(prefix)] == prefix for stem, prefix in covered):
+                errors.append(f"正文结果 {match[0]} 不在 findings.md 的结果键中，写作只能使用已列出的发现")
+    if "导师" in field(plan, "任务来源"):
+        for row in table_rows(section(plan, 0)):
+            if len(row) >= 4:
+                status = "；".join(f"{item}：{'、'.join(support.get(item, ['无结论']))}"
+                                  for item in split_ids(row[3]) if item in ids)
+                info.append(f"导师要求 {row[0]} → {status or row[3]}")
+    return errors, info
+
+
+# ---------------------------------------------------------------- review
+
+ALWAYS_APPLICABLE = {"G-01", "G-02", "G-07", "G-10"}
+# 领域项与主干项（或另一领域项）查的是同一件事：结论相同时证据写“见 G-04”，不再重复论证
+OVERLAP = {"AI-03": "G-04", "AI-07": "G-04", "AI-08": "G-04", "BD-03": "G-04", "BD-09": "G-04",
+           "MS-01": "G-05", "BD-04": "G-05", "AI-10": "G-05", "BD-08": "G-05",
+           "MS-05": "G-08", "BD-12": "G-08", "BD-01": "G-09", "BD-05": "G-09", "MS-04": "AI-16"}
+EVIDENCE_PATH = re.compile(r"(?<![\w/.])((?:sources|results|figures|code|data|paper|lit|evidence|runs|review)/"
+                           r"[^\s，。；;,|)）、`]+)")
+
+
+def domain_levels(t):
+    levels = {}
+    for domain in plan_domains(t):
+        if domain in DOMAIN_FILES:
+            document = SKILL / "references/domains" / (DOMAIN_FILES[domain] + ".md")
+            levels.update(re.findall(r"^\| ([A-Z]+-\d+) \| (阻断|重要|建议) \|", document.read_text(encoding="utf-8"), re.M))
+    return levels
 
 
 def check_review(t, fp):
@@ -1302,6 +1861,8 @@ def check_review(t, fp):
     if not p.is_file():
         return ["缺 review/report.md（审稿阶段产出）"]
     text, errs = p.read_text(encoding="utf-8"), []
+    plan = (t / "plan.md").read_text(encoding="utf-8")
+    numeric = field(plan, "交付类型") == "paper" and field(plan, "研究方法") == "quantitative"
     if field(text, "结论") != "通过":
         errs.append("审稿结论不是“通过”")
     if field(text, "指纹") != fp:
@@ -1314,38 +1875,66 @@ def check_review(t, fp):
         errs.append("缺有效审稿日期 YYYY-MM-DD")
     if set(re.split(r"[,，\s]+", field(text, "领域包"))) != set(plan_domains(t)):
         errs.append("审稿报告的领域包与计划不符")
-    required = {f"G-{number:02}" for number in range(1, 12)}
-    for domain in plan_domains(t):
-        if domain in DOMAIN_FILES:
-            document = SKILL / "references/domains" / (DOMAIN_FILES[domain] + ".md")
-            required.update(re.findall(r"^\| ([A-Z]+-\d+) \|", document.read_text(encoding="utf-8"), re.M))
+    levels = domain_levels(t)
+    required = {f"G-{number:02}" for number in range(1, 12)} | set(levels)
     seen, checked = set(), set()
     sections = dict(re.findall(r"^## (\d+)\.[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S))
     if set("123456") - sections.keys():
         errs.append("审稿报告须保留模板的六个编号章节")
-    for section, index in (("4", 2), ("5", 3)):
-        for row in rows(sections.get(section, "")):
-            if row[0] == "编号":
-                continue
-            if row[0] in seen or len(row) <= index + 1 or row[index] not in ("通过", "不适用") or not row[index + 1]:
-                errs.append(f"{row[0]}：检查未通过、重复或缺依据")
-            seen.add(row[0])
+    entries = []
+    for number, index in (("4", 2), ("5", 3)):
+        for row in rows(sections.get(number, "")):
+            if row[0] != "编号":
+                entries.append((row[0], row[index] if len(row) > index else "", row[index + 1] if len(row) > index + 1 else ""))
+    outcome = {code: result for code, result, _ in entries}
+    for code, result, evidence in entries:
+        reference = re.match(r"见\s*([A-Z]+-\d+)", evidence)
+        if code in seen or result not in ("通过", "不适用"):
+            errs.append(f"{code}：检查未通过、重复或缺结果")
+        elif reference:
+            if OVERLAP.get(code) != reference[1]:
+                errs.append(f"{code}：只有与其他项重复的检查可写“见 …”" +
+                            (f"，本项只能引用 {OVERLAP[code]}" if code in OVERLAP else "，本项须单独写证据"))
+            elif result != "通过" or outcome.get(reference[1]) != "通过":
+                errs.append(f"{code}：引用 {reference[1]} 时两项都须为“通过”，否则单独写证据或理由")
+        elif result == "不适用":
+            blocking = levels.get(code) == "阻断"
+            if code in ALWAYS_APPLICABLE:
+                errs.append(f"{code}：该项对所有论文和综述都适用，不能填“不适用”")
+            elif not filled(evidence, 8 if blocking else 4):
+                errs.append(f"{code}：“不适用”须写具体理由" + ("，阻断项至少 8 个字" if blocking else ""))
+        elif not filled(evidence, 2):
+            errs.append(f"{code}：“通过”须写证据位置")
+        seen.add(code)
     if required - seen:
         errs.append("未覆盖检查项：" + ", ".join(sorted(required - seen)))
+    for item in sorted(set(EVIDENCE_PATH.findall("\n".join(sections.get(x, "") for x in "2345")))):
+        if not (t / re.sub(r"[#:].*$", "", item).rstrip(".")).exists():
+            errs.append(f"审稿证据指向不存在的文件：{item}")
     claims = [row for row in rows(sections.get("2", "")) if row[0] != "论文位置"]
-    if not claims or any(len(row) < 4 or not all(row[:3]) or row[3] != "是" for row in claims):
-        errs.append("缺主张与证据核对记录或存在不一致")
-    reviewed_quotes = set()
+    if not claims or any(len(row) < 4 or not all(filled(cell) for cell in row[:3]) or row[3] != "是" for row in claims):
+        errs.append("缺主张与证据核对记录、证据写成“同上”等占位，或存在不一致")
+    if numeric:
+        for row in findings_rows(t):
+            for token in split_ids(row[2], slash=False) if len(row) > 2 else []:
+                if token not in sections.get("2", ""):
+                    errs.append(f"主张—证据核对缺发现 {row[0]} 的证据 {token}")
+    for rel in external_outputs(t):
+        if rel not in text:
+            errs.append(f"外部运行结果 {rel} 须在审稿报告中逐个核对运行日志")
+    reviewed_quotes, reviewed_uses = set(), set()
     for row in rows(sections.get("3", "")):
         if row[0] == "引用键":
             continue
-        if len(row) >= 4 and all(row[:3]) and row[3] == "是":
+        if len(row) >= 4 and all(filled(cell) for cell in row[:3]) and row[3] == "是":
             checked.add(row[0])
-            if any(row[5:]):
-                if len(row) != 8 or not all(row[5:]):
+            uses = use_set(row[5] if len(row) > 5 else "")
+            reviewed_uses.update((row[0], use) for use in uses)
+            if any(row[6:8]):
+                if len(row) != 8 or not all(row[5:8]):
                     errs.append(f"{row[0]}：人工摘录复核缺 use、page 或 token")
                 else:
-                    reviewed_quotes.add((row[0], *row[5:]))
+                    reviewed_quotes.add((row[0], ",".join(sorted(uses, key=lambda x: (len(x), x))), *row[6:8]))
         else:
             errs.append(f"{row[0]}：引用复核未通过或缺凭证")
     if not checked:
@@ -1362,7 +1951,7 @@ def check_review(t, fp):
         manual = {key for key in included if bib.get(key, {}).get("x-verified")}
         if manual - checked:
             errs.append("缺人工凭证复核：" + ", ".join(sorted(manual - checked)))
-        core = set()
+        core, core_uses = set(), set()
         evidence = t / "evidence/cite-claims.jsonl"
         if evidence.is_file():
             for line in evidence.read_text(encoding="utf-8").splitlines():
@@ -1375,15 +1964,20 @@ def check_review(t, fp):
                         continue
                     if claim.get("core"):
                         core.add(claim["key"])
+                        if claim["key"] in cited:
+                            core_uses.update((claim["key"], str(use)) for use in uses_of(claim))
                     exception = claim.get("manual_quote")
                     if isinstance(exception, dict):
-                        key, use, page = claim["key"], str(claim.get("use", 1)), str(claim.get("page"))
+                        key, page = claim["key"], str(claim.get("page"))
+                        use = ",".join(sorted(map(str, uses_of(claim)), key=lambda x: (len(x), x)))
                         if (key, use, page, str(exception.get("token"))) not in reviewed_quotes:
                             errs.append(f"{key}：缺人工摘录复核 use={use} page={page}，请在报告第 3 节逐条记录")
                         if str(exception.get("checked_by", "")).strip().casefold() == field(text, "审稿人").casefold():
                             errs.append(f"{key}：人工摘录初核人与审稿人须不同")
         if (core & cited) - checked:
             errs.append("缺核心引用复核：" + ", ".join(sorted((core & cited) - checked)))
+        for key, use in sorted(core_uses - reviewed_uses):
+            errs.append(f"{key}：核心引用须逐次复核，第 3 节缺 use={use} 一行")
         if len(checked & (cited - core)) * 10 < len(cited - core) * 3:
             errs.append("非核心引用抽查不足 30%")
     return errs
@@ -1403,25 +1997,124 @@ def cmd_gate(a):
     step(f"计划材料与版本（{scope}）", check_plan(t))
     if scope != "design":
         numeric = scope == "paper" and field(plan, "研究方法") == "quantitative"
-        step("正文与发现", check_manuscript(t, numeric))
-        errs, n = check_prov(t)
+        notes = []
+        step("正文与发现", check_manuscript(t, numeric, notes), notes)
+        notes = []
+        errs, n = check_prov(t, notes)
         if numeric and not any((t / "results").glob("*.json")):
             errs.append("定量论文缺结果文件")
-        step(f"来源登记（{n} 个）", errs)
+        step(f"来源登记与运行记录（{n} 个）", errs, notes)
         errs, n = check_render(t, write=not errs)
         step(f"论文渲染（{n} 个占位符）", errs)
+        if numeric:
+            errs, info = check_trace(t)
+            step("计划、发现与正文对应", errs, info)
         reminders = []
         errs, n = check_audit(t, reminders)
         step(f"数字来源审计（{n} 个字面数字）", errs, reminders)
     errs, warns, oks = check_cite(t, offline=a.offline, scope="literature" if scope == "design" else "all")
     step("文献元数据与摘录记录", errs, warns)
-    if scope != "design":
+    if scope != "design" and not a.draft:
         fp = fingerprint(t)
         step("审稿报告结构与版本", check_review(t, fp))
         print(f"\n当前指纹：{fp}")
-    print("结论：" + ("自动检查通过" if allok else "未通过，按上面的问题退回对应阶段"))
+    passed = "审稿前检查通过（未检查审稿报告）" if a.draft and scope != "design" else "自动检查通过"
+    print("结论：" + (passed if allok else "未通过，按上面的问题退回对应阶段"))
     print("脚本不证明确认或审稿身份、论据真实性、代码实际运行或可复现性，需另行核实。")
     sys.exit(0 if allok else 1)
+
+
+# ---------------------------------------------------------------- excerpt / search / checklist
+
+def claim_records(t):
+    path = t / "evidence/cite-claims.jsonl"
+    found = []
+    for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
+        try:
+            claim = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(claim, dict):
+            found.append(claim)
+    return found
+
+
+def source_pages(t, target):
+    if target.startswith("sources/"):
+        path = source_file(t, target)
+    else:
+        record = source_records(t).get(target)
+        if not isinstance(record, dict):
+            fail(f"{target} 还没有用 source 登记原文；也可以直接写 sources/ 下的文件路径")
+        path = source_file(t, record.get("file"))
+    if not path:
+        fail(f"{target} 的原文不存在或为空")
+    try:
+        return extract_pages(path)
+    except Exception as error:
+        fail(f"原文提取失败：{error}")
+
+
+def cmd_excerpt(a):
+    t = load_task(a.task)
+    pages = source_pages(t, a.key)
+    claims = [claim for claim in claim_records(t) if claim.get("key") == a.key and (a.use is None or a.use in uses_of(claim))]
+    if not claims:
+        fail(f"cite-claims.jsonl 中没有 {a.key}" + (f" 第 {a.use} 次引用" if a.use else "") + " 的摘录")
+    missing = 0
+    for claim in claims:
+        print(f"== {a.key} use={use_text(claim)} page={claim.get('page', 1)} {claim.get('where', '')} "
+              f"read={claim.get('read', '')}{' core' if claim.get('core') else ''}")
+        print(f"论文说法：{claim.get('claim', '')}")
+        hit = locate(claim, pages)
+        if hit:
+            print(window(*hit, a.chars))
+        else:
+            missing += 1
+            print("登记页中找不到这段摘录：先运行 cite 查看原因；人工摘录须打开 PDF 原页核对")
+    sys.exit(1 if missing else 0)
+
+
+def cmd_search(a):
+    t = load_task(a.task)
+    pages = source_pages(t, a.key)
+    terms = [normalize(term, True) for term in a.terms if term.strip()]
+    if not terms:
+        fail("请给出至少一个关键词")
+    hits = 0
+    for number, page in enumerate(pages, 1):
+        text, last = normalize(page, True), -1
+        for match in re.finditer(re.escape(terms[0]), text, re.I):
+            if match.start() <= last:
+                continue
+            left, right = max(0, match.start() - a.chars), min(len(text), match.end() + a.chars)
+            if all(re.search(re.escape(term), text[left:right], re.I) for term in terms[1:]):
+                print(f"-- 第 {number} 页")
+                print(window(text, match.start(), match.end(), a.chars))
+                hits, last = hits + 1, right
+                if hits >= a.limit:
+                    print(f"（只显示前 {a.limit} 处，可增加关键词缩小范围或调大 --limit）")
+                    return
+    if not hits:
+        print("没有找到同时包含这些关键词的段落")
+        sys.exit(1)
+
+
+def cmd_checklist(a):
+    t = load_task(a.task)
+    general = re.findall(r"^\s*\| (G-\d\d) \| (.+?) \|$", (SKILL / "references/stages/review.md").read_text(encoding="utf-8"), re.M)
+    print("## 4. 主干检查\n> G-01、G-02、G-07、G-10 不能填“不适用”。")
+    print("| 编号 | 检查项 | 结果 | 证据位置 | 问题与修改要求 |\n|---|---|---|---|---|")
+    for code, item in general:
+        print(f"| {code} | {item} |  |  |  |")
+    print("\n## 5. 领域包检查\n> 阻断项填“不适用”须写至少 8 个字的理由。标注重复的项结论相同时，证据写“见 编号”。")
+    print("| 编号 | 级别 | 检查项 | 结果 | 证据位置 | 问题与修改要求 |\n|---|---|---|---|---|---|")
+    for domain in plan_domains(t):
+        if domain in DOMAIN_FILES:
+            document = (SKILL / "references/domains" / (DOMAIN_FILES[domain] + ".md")).read_text(encoding="utf-8")
+            for code, level, item in re.findall(r"^\| ([A-Z]+-\d+) \| (阻断|重要|建议) \| (.+?) \|$", document, re.M):
+                note = f"（与 {OVERLAP[code]} 重复）" if code in OVERLAP else ""
+                print(f"| {code} | {level} | {item}{note} |  |  |  |")
 
 
 # ---------------------------------------------------------------- main
@@ -1437,12 +2130,21 @@ def main():
     p.add_argument("--outline", choices=sorted(OUTLINES), help="仅决定新稿章节，已有源稿不覆盖")
     p.add_argument("--scope", choices=SCOPES, default="paper")
     p.add_argument("--method", choices=METHODS, default="quantitative")
-    p = sp.add_parser("stamp")
+    p = sp.add_parser("run", help="执行命令，只登记本次运行生成或更新的结果、图和中间数据")
+    p.add_argument("task")
+    p.add_argument("--script", required=True, help="code/ 下被命令调用的脚本")
+    p.add_argument("--inputs", nargs="*", default=[], help="数据、配置等输入")
+    p.add_argument("--outputs", nargs="*", default=[], help="必须由本次运行生成的文件")
+    p.add_argument("--seed")
+    p.add_argument("--timeout", type=float, help="超时秒数")
+    p = sp.add_parser("stamp", help="登记无法在本机运行的外部结果，gate 会单列")
     p.add_argument("task")
     p.add_argument("file")
     p.add_argument("--script", required=True)
     p.add_argument("--inputs", nargs="*")
     p.add_argument("--command", required=True)
+    p.add_argument("--note", required=True, help="运行位置、作业号和时间")
+    p.add_argument("--log", required=True, help="任务目录内的运行日志")
     p.add_argument("--seed")
     for name in ("prov", "render", "audit", "fingerprint", "seal"):
         sp.add_parser(name).add_argument("task")
@@ -1463,12 +2165,31 @@ def main():
     p = sp.add_parser("gate")
     p.add_argument("task")
     p.add_argument("--offline", action="store_true")
-    a = ap.parse_args()
+    p.add_argument("--draft", action="store_true", help="写作阶段使用：跳过审稿报告检查")
+    p = sp.add_parser("excerpt", help="显示摘录在原文中的前后文")
+    p.add_argument("task")
+    p.add_argument("key")
+    p.add_argument("--use", type=int, help="只看第几次引用")
+    p.add_argument("--chars", type=int, default=600, help="摘录前后各显示的字符数")
+    p = sp.add_parser("search", help="在已登记原文中按关键词定位段落")
+    p.add_argument("task")
+    p.add_argument("key", help="引用键，或 sources/ 下的文件路径")
+    p.add_argument("terms", nargs="+", help="关键词；多个词须出现在同一段附近")
+    p.add_argument("--chars", type=int, default=300)
+    p.add_argument("--limit", type=int, default=8)
+    sp.add_parser("checklist", help="生成审稿报告第 4、5 节检查表").add_argument("task")
+    args, command = sys.argv[1:], []
+    if args[:1] == ["run"] and "--" in args:
+        split = args.index("--")
+        args, command = args[:split], args[split + 1:]
+    a = ap.parse_args(args)
+    a.argv = command
     if a.cmd == "doctor":
         ready, detail = pdf_environment()
         print(f"Python {sys.executable}\n{detail}")
         sys.exit(0 if ready else 1)
-    {"init": cmd_init, "source": cmd_source, "seal": cmd_seal, "stamp": cmd_stamp, "prov": cmd_prov, "render": cmd_render, "audit": cmd_audit,
+    {"init": cmd_init, "source": cmd_source, "seal": cmd_seal, "run": cmd_run, "stamp": cmd_stamp, "prov": cmd_prov,
+     "render": cmd_render, "audit": cmd_audit, "excerpt": cmd_excerpt, "search": cmd_search, "checklist": cmd_checklist,
      "cite": cmd_cite, "fingerprint": cmd_fingerprint, "gate": cmd_gate}[a.cmd](a)
 
 

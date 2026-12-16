@@ -14,14 +14,14 @@ metadata:
 
 ## 硬规则
 
-任何阶段都不能违反。细则、文件格式和脚本能力边界见 [integrity.md](references/integrity.md)。
+任何阶段都不能违反。检查分工和脚本能力边界见 [integrity.md](references/integrity.md)，文件格式按需读 [引用证据](references/evidence/citations.md) 或 [结果与数字](references/evidence/results.md)。
 
 1. **不编造。** 文献、作者、年份、页码、引语、数据、样本量、实验结果、统计量、访谈内容，都不能凭记忆或推测写出。
 2. **引用先核验。** bib 条目从 Crossref、arXiv、DataCite 或出版商页面导出，不手敲。每个被引文献都在
    `sources/` 留存实际阅读的版本，用 `source` 绑定引用键。`evidence/cite-claims.jsonl` 逐次记录主张、摘录与位置。查过正式版本后才能保留预印本。读不到原文，就不能用它支撑具体论断。
 3. **数字可追溯。** 论文中的结果数字只能写成占位符 `{{r:文件.键|格式}}`，由 `render` 从 `results/*.json` 生成。
-   结果文件必须由 `code/` 下的脚本产出，并用 `stamp` 登记来源。其他数字（文献中的数字、预设参数、常数）
-   登记到 `evidence/numbers-allow.jsonl` 并写明来源。
+   结果、图和中间数据都用 `run` 执行 `code/` 下的脚本生成，脚本只登记本次运行实际生成的文件。只能在外部机器运行的结果用 `stamp` 登记为外部运行并单独披露。
+   其他数字（文献中的数字、预设参数、常数）登记到 `evidence/numbers-allow.jsonl`，写明来源并限定到具体位置。
 4. **做不到就停下说明。** 拿不到数据、跑不了实验、查不到文献时，报告用户并写“未执行 / 待补”，
    不能拿合成数据、估计值或“示意结果”顶替。确实使用模拟或合成数据的，论文中必须明示。
 5. **结果照实报告。** 不显著、负结果、与假设相反的结果都要写。不挑选结果，不为了显著反复改分析。
@@ -36,15 +36,19 @@ metadata:
 | 子命令 | 作用 |
 |---|---|
 | `init <任务目录> --domain ai,ms,bigdata [--scope paper\|review\|design] [--method quantitative\|qualitative\|theory] [--format md\|tex] [--outline 提纲]` | 建任务目录和对应章节，默认完整定量论文 |
-| `source <任务目录> <引用键> sources/<文件> --version <实际阅读版本>` | 绑定原文哈希、阅读版本与 bib 条目。预印本和版本更新见 [证据规范](references/integrity.md#原文和版本) |
+| `source <任务目录> <引用键> sources/<文件> --version <实际阅读版本>` | 绑定原文哈希、阅读版本与 bib 条目。预印本和版本更新见 [引用证据](references/evidence/citations.md#原文和版本) |
+| `search <任务目录> <引用键或 sources/文件> <关键词…> [--chars N] [--limit N]` | 在已登记原文中定位含全部关键词的段落，代替通读长 PDF 找摘录 |
+| `excerpt <任务目录> <引用键> [--use N] [--chars N]` | 显示每条摘录在原文中的前后文，供写作复查和审稿核对 |
 | `seal <任务目录>` | 用户明确确认后锁定当前计划摘要，不能代替确认或正式预注册 |
-| `stamp <任务目录> <文件> --script <脚本> --inputs <输入…> --command <命令> --seed <种子>` | 登记结果或图的来源，记录脚本和输入的哈希 |
-| `prov <任务目录>` | 检查脚本或输入在出结果后有没有变，结果和图有没有被替换 |
+| `run <任务目录> --script <脚本> [--inputs <输入…>] [--outputs <必需输出…>] [--seed <种子>] -- <命令>` | 执行命令，保存日志和运行记录到 `runs/`，只登记本次生成或更新的结果、图和中间数据。失败的运行保留记录，不登记输出 |
+| `stamp <任务目录> <文件> --script <脚本> --command <命令> --note <运行位置与作业号> --log <日志>` | 只用于无法在本机运行的外部结果，gate 单列，审稿须逐个核对日志 |
+| `prov <任务目录>` | 检查运行记录、脚本和输入有没有变，并沿中间数据追到原始数据；计划重新锁定后，旧结果须重跑或在 log.md 写明沿用理由 |
 | `render <任务目录>` | 用结果值替换占位符，生成 `paper/paper.md` 或 `paper.tex` |
 | `audit <任务目录>` | 拦截未登记的结果和定量表达，另列需结合上下文判断的数量词 |
 | `cite <任务目录> [--literature] [-v] [--refresh]` | 加 `--literature` 查文献矩阵，默认查正文每次引用。核对每条摘录、来源版本和元数据，人工例外单列 |
 | `fingerprint <任务目录>` | 当前论文和证据的指纹，写进审稿报告 |
-| `gate <任务目录> [--offline]` | 按计划中的交付类型检查。离线只用已有匹配记录和人工凭证，缺记录会失败 |
+| `checklist <任务目录>` | 按计划中的领域输出审稿报告第 4、5 节表格，标出与主干重复的项 |
+| `gate <任务目录> [--offline] [--draft]` | 按计划中的交付类型检查。离线只用已有匹配记录和人工凭证，缺记录会失败。`--draft` 用于写作阶段，跳过审稿报告 |
 
 领域代码：`ai` 人工智能，`ms` 管理科学，`bigdata` 大数据。可以多选，例如在大数据上做机器学习，就选 `bigdata,ai`。
 
@@ -59,7 +63,7 @@ metadata:
 | 3 设计 | [design.md](references/stages/design.md) | 按方法选择设计项 | plan.md 第 4–9 节 | **用户确认**后填写记录并运行 `seal` |
 | 4 执行 | [execute.md](references/stages/execute.md) | | data/、code/、results/、figures/ | `prov` 通过 |
 | 5 分析 | [analysis.md](references/stages/analysis.md) | 分析阶段必须产出 | results/、figures/、findings.md、log.md | `prov` 通过，偏离已记录 |
-| 6 写作 | [writing.md](references/stages/writing.md) | 报告规范 | paper/paper.src.* | `render`、`audit`、`cite` 通过 |
+| 6 写作 | [writing.md](references/stages/writing.md) | 报告规范 | paper/paper.src.* | `gate --draft` 通过 |
 | 7 审稿 | [review.md](references/stages/review.md) | 审稿检查表 | review/report.md | `gate` 全部通过 |
 
 领域包：[ai.md](references/domains/ai.md)、[management-science.md](references/domains/management-science.md)、
@@ -67,10 +71,11 @@ metadata:
 
 ## 准备任务
 
+0. **导师定题：** 题目、创新点或方向由导师给出时，把计划顶部的 `任务来源` 改为“导师定题”，在第 0 节逐字记录原题、原话位置和每条要求，并把每条要求对应到第 3 节可证伪的假设。导师的创新点是待验证的目标，不是已成立的结论。结果不支持时如实报告、分析原因并给出后续建议；发现已有人做过、资源不足或方向需要调整时，列出证据请导师决定。
 1. **任务目录：** 用户指定的位置优先。其次，在 Git 仓库内放 `research/<slug>/`；不在仓库内则放 `~/research/<slug>/`。
    目录已存在时，读 `plan.md`、`log.md`、`findings.md` 和审稿报告，从当前阶段接着做，不重建。
 2. **领域：** 按研究内容选择领域包。拿不准时问用户，给出推荐。
-3. 按用户目标选择 `--scope` 和 `--method` 后运行 `init`。论文格式默认 Markdown，LaTeX 使用 `--format tex`。保留计划模板的字段名与表格标题。旧任务先按 [迁移说明](references/integrity.md#迁移与验证) 核对。
+3. 按用户目标选择 `--scope` 和 `--method` 后运行 `init`。论文格式默认 Markdown，LaTeX 使用 `--format tex`。保留计划模板的字段名与表格标题。旧任务先按 [迁移说明](references/migration.md) 核对。
    `--outline` 仅影响新稿章节。纯综述固定为 `review`。其他任务默认按质性 `qualitative`、理论 `theory` 或定量领域选提纲。定量单领域默认 `ai-method`、`management` 或 `bigdata`，跨领域默认 `empirical`。AI 应用选 `ai-application`，运筹优化选 `optimization`。已有稿件不覆盖，可据 [提纲清单](templates/outlines.json) 调整。写作时按 [写作阶段](references/stages/writing.md) 分节读取指导。
 4. 交付范围写入计划第 9 节。`gate` 读取计划顶部的交付类型，不用命令行切换验收标准。
    - `design` 研究设计走 1–3，核对矩阵、摘录和确认版计划，人工复核凭证后交付。无需论文、实验或审稿报告。
@@ -79,7 +84,7 @@ metadata:
 
 ## 推进规则
 
-- 每个阶段先读执行文件再动手。产物写进任务目录，不能只留在对话里。
+- 每个阶段先读执行文件再动手。领域包只读当前阶段对应的小节（见流程表“领域包参与”列），审稿用 `checklist` 生成检查表。产物写进任务目录，不能只留在对话里。
 - 下游发现上游问题时，退回上游阶段，受影响的下游重做。未受影响的决定照常沿用。
 - 走第 3 阶段的任务，由用户确认计划后才能运行 `seal`。计划发生变化，保留旧版并按设计阶段重新确认。
 - 计划确认之前不做正式分析。可以先探查数据能否获取、有哪些字段、规模多大，
@@ -101,6 +106,8 @@ metadata:
 - 确认版设计或渲染后论文的路径
 - 适用时附审稿报告路径，以及其中仍然存在的“重要”和“建议”项
 - 事前计划、正式预注册状态与实际偏离
+- 导师定题时，`gate` 输出的每条“导师要求 R… →”状态：支持、不支持、不确定或未执行
+- 计划中未执行的假设及原因、外部运行结果及其日志位置
 - 只读过摘要的引用
 - 人工凭证核验的引用、自动无法匹配的摘录及其人工复核依据、保留预印本的原因
 - 局限与未完成项

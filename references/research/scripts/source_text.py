@@ -98,10 +98,42 @@ def unquote(text):
     return text
 
 
-def contains_quote(needle, text):
+def find_quote(needle, text):
     prefix = r"(?<![a-zA-Z0-9])" if needle[0].isascii() and needle[0].isalnum() else ""
     suffix = r"(?![a-zA-Z0-9])" if needle[-1].isascii() and needle[-1].isalnum() else ""
-    return re.search(prefix + re.escape(needle) + suffix, text) is not None
+    return re.search(prefix + re.escape(needle) + suffix, text)
+
+
+def contains_quote(needle, text):
+    return find_quote(needle, text) is not None
+
+
+def use_text(claim):
+    """引用序号的规范写法：3 或 1,3。"""
+    use = claim.get("use", 1)
+    return ",".join(map(str, use)) if isinstance(use, list) else str(use)
+
+
+def locate(claim, pages):
+    """在登记页中定位摘录，返回 (规范化页文本, 起点, 终点)，找不到时返回 None。"""
+    page = claim.get("page", 1)
+    target = claim.get("context") or claim.get("support") or ""
+    if type(page) is not int or not 1 <= page <= len(pages) or not isinstance(target, str) or not target.strip():
+        return None
+    for join_words in (False, True):
+        text = normalize(pages[page - 1], join_words)
+        needle = unquote(normalize(target, join_words))
+        match = find_quote(needle, text) if needle else None
+        if match:
+            return text, match.start(), match.end()
+    return None
+
+
+def window(text, start, end, chars):
+    """摘录前后各取 chars 个字符，摘录本身用【】标出。"""
+    left, right = max(0, start - chars), min(len(text), end + chars)
+    return (("…" if left else "") + text[left:start] + "【" + text[start:end] + "】" + text[end:right] +
+            ("…" if right < len(text) else ""))
 
 
 def enough_context(text):
@@ -137,7 +169,7 @@ def check_quote(claim, pages, record):
     hint = suggest_location(quote, text)
     if not record["file"].lower().endswith(".pdf"):
         return f"摘录未匹配{hint}，请核对版本和位置", False
-    fields = (record["sha256"], record["bib"], record["version"], claim["key"], str(claim.get("use", 1)),
+    fields = (record["sha256"], record["bib"], record["version"], claim["key"], use_text(claim),
               str(page), claim["where"], claim["claim"], claim["support"], context)
     token = hashlib.sha256("\0".join(fields).encode()).hexdigest()
     manual = claim.get("manual_quote")
