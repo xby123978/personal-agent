@@ -634,6 +634,8 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("计划版本", self.cli("prov", expected=1))
         log = self.task / "log.md"
         log.write_text(log.read_text() + "| 2026-12-16 | 偏离计划 | results/test.json 沿用 | 指标定义未变 | 无 | 方法节说明 |\n")
+        self.assertIn("沿用旧结果", self.cli("prov", expected=1))
+        log.write_text(log.read_text() + "| 2026-12-16 | 沿用旧结果 | results/test.json | 指标定义未变 | 无 | 方法节说明 |\n")
         self.cli("prov")
 
     # ------------------------------------------------ 计划完整性与导师交接（场景 B、报告 01）
@@ -917,7 +919,9 @@ class ResearchTests(unittest.TestCase):
         self.cli("seal")
         self.reviewed()
         self.gate_fails("由计划锁定前的运行生成，只能算探索")
-        self.run_script("code/test.py", "data/raw/input")
+        self.assertIn("只改了修改时间", self.run_script("code/test.py", "data/raw/input", expected=1))
+        self.cli("run", "--script", "code/test.py", "--inputs", "data/raw/input", "--outputs", "results/test.json",
+                 "--", sys.executable, "code/test.py")
         self.refingerprint()
         self.cli("gate", "--offline")
 
@@ -947,7 +951,11 @@ class ResearchTests(unittest.TestCase):
         self.reviewed()
         output = self.gate_fails("实验 E2：计划中的实验在 findings.md 没有结果")
         findings = self.task / "findings.md"
-        findings.write_text(FINDING + "\n| F2 | E2 | 消融 | test.rate | H1 | 部分完成 | 不确定 | 只跑一个种子 | 随机波动 | 不能归因 |")
+        script = self.write_script("ablation.py", 'Path("results/ablation.json").write_text(json.dumps({"gap": 0.01}))')
+        self.run_script(script, "data/raw/input")
+        findings.write_text(FINDING + "\n| F2 | E2 | 消融 | ablation.gap | H1 | 部分完成 | 不确定 | 只跑一个种子 | 随机波动 | 不能归因 |")
+        self.source.write_text(self.source.read_text() + " 消融差值 {{r:ablation.gap|.2f}}。")
+        self.report.write_text(self.report.read_text().replace("## 3.", "| 结果 | 消融 | ablation.gap | 是 | |\n\n## 3.", 1))
         self.refingerprint()
         output = self.cli("gate", "--offline")
         self.assertIn("F2 部分完成", output)
@@ -985,3 +993,60 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("自动检查全部通过", self.cli("next"))
         self.plan.write_text(self.plan.read_text().replace("主分析：比较", "主分析：改了"))
         self.assertIn("下一步：阶段 3 设计", self.cli("next"))
+
+    # ------------------------------------------------ 第二轮复测问题
+
+    def test_experiment_results_must_come_from_its_outputs(self):
+        self.prepare()
+        self.plan.write_text(add_row(self.plan.read_text(), 7, "| E2 | 消融 | H1 | results/ablation.json | 移除后区间不含零 |"))
+        self.cli("seal")
+        self.results()
+        self.reviewed()
+        (self.task / "findings.md").write_text(FINDING + "\n| F2 | E2 | 消融 | test.rate | H1 | 完成 | 支持 | 统计 | 其他 | 局限 |")
+        self.refingerprint()
+        self.gate_fails("发现 F2：实验 E2 的结果须来自计划中的预期产出 results/ablation.json")
+
+    def test_touched_old_result_is_not_reregistered(self):
+        self.prepare()
+        self.results()
+        (self.task / "data/raw/input").write_text("0.9")
+        script = self.write_script("touch.py", 'import os\nos.utime("results/test.json")\nPath("data/raw/input").read_text()')
+        self.assertIn("没有生成或更新", self.run_script(script, "data/raw/input", expected=1))
+        self.assertIn("输入", self.cli("prov", expected=1))
+        self.cli("run", "--script", script, "--inputs", "data/raw/input", "--outputs", "results/test.json",
+                 "--", sys.executable, script, expected=1)
+        self.assertTrue(self.output.is_file())
+        self.assertIn("输入", self.cli("prov", expected=1))
+        script = self.write_script("same.py", 'Path("results/test.json").write_text(Path("results/test.json").read_text())')
+        self.cli("run", "--script", script, "--outputs", "results/test.json", "--", sys.executable, script, expected=1)
+        self.assertTrue(self.output.is_file())
+        self.run_script("code/test.py", "data/raw/input")
+        self.cli("prov")
+
+    def test_log_must_explicitly_allow_reuse(self):
+        self.prepare()
+        self.results()
+        self.plan.write_text(self.plan.read_text().replace("主分析：比较", "主分析：改进后的比较"))
+        self.cli("seal")
+        log = self.task / "log.md"
+        base = log.read_text()
+        log.write_text(base + "| 2026-12-16 | 决定 | results/test.json 已失效，禁止沿用 | 计划变了 | 需重跑 | 无 |\n")
+        self.assertIn("计划版本与当前锁定版本不同", self.cli("prov", expected=1))
+        log.write_text(base + "| 2026-12-16 | 沿用旧结果 | results/test.json | 只改了措辞，主分析不变 | 无 | 方法节说明 |\n")
+        self.cli("prov")
+
+    def test_hidden_placeholder_does_not_count(self):
+        self.prepare()
+        self.results()
+        self.reviewed()
+        script = self.write_script("other.py", 'Path("results/other.json").write_text(json.dumps({"gap": 0.02}))')
+        self.run_script(script, "data/raw/input")
+        (self.task / "findings.md").write_text(FINDING + "\n| F2 | 探索性 | 子集 | other.gap | 探索性 | 完成 | 不确定 | 区间 | 样本少 | 不能推广 |")
+        text = self.source.read_text() + " 子集差值 {{r:other.gap|.2f}}。"
+        self.source.write_text(text.replace(" Rate {{r:test.rate|.1%}}.", " <!-- Rate {{r:test.rate|.1%}} -->"))
+        self.refingerprint()
+        self.gate_fails("发现 F1（支持）没有写进正文")
+        self.source.write_text(text.replace(" Rate {{r:test.rate|.1%}}.", "\n```\nRate {{r:test.rate|.1%}}\n```\n"))
+        self.gate_fails("发现 F1（支持）没有写进正文")
+        self.source.write_text(text)
+        self.assertNotIn("没有写进正文", self.cli("gate", "--offline", expected=1))

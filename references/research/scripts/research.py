@@ -34,6 +34,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -304,6 +305,29 @@ def hardcoded(script, data, label):
     return found
 
 
+def registered_digests(t):
+    """各输出文件上次登记时的内容摘要，用来识别只改了修改时间、内容没变的文件。"""
+    found = {}
+    for f in (t / "results").glob("*.json") if (t / "results").is_dir() else []:
+        try:
+            meta = json.loads(f.read_text(encoding="utf-8")).get("_meta")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(meta, dict) and meta.get("output_sha256"):
+            found[f"results/{f.name}"] = meta["output_sha256"]
+    for side in (t / "figures").rglob("*.meta.json") if (t / "figures").is_dir() else []:
+        try:
+            digest = json.loads(side.read_text(encoding="utf-8")).get("output_sha256")
+        except (ValueError, AttributeError):
+            continue
+        if digest:
+            found[side.with_name(side.name[:-len(".meta.json")]).relative_to(t).as_posix()] = digest
+    for rel, digest in producers(t):
+        if rel and rel.startswith("data/processed/"):
+            found[rel] = digest
+    return found
+
+
 def plan_sealed(t):
     """运行时计划是否已锁定且未改动；锁定前的运行只能算探索。"""
     seal = t / "evidence/plan.sha256"
@@ -336,6 +360,12 @@ def cmd_run(a):
               "sealed": plan_sealed(t), "python": sys.version.split()[0], "platform": platform.platform(), "started": now()}
     if (t / "code/ENV.md").is_file():
         record["env_sha256"] = hash_path(t / "code/ENV.md")
+    registered = registered_digests(t)
+    aside = runs / f"{run_id}.prev"
+    for rel in sorted(wanted):
+        if (t / rel).is_file():
+            (aside / rel).parent.mkdir(parents=True, exist_ok=True)
+            (t / rel).rename(aside / rel)
     before, clock = output_state(t), time.monotonic()
     with open(log, "wb") as handle:
         try:
@@ -347,7 +377,9 @@ def cmd_run(a):
             handle.write(f"\n[research run] 超过 {a.timeout} 秒，已终止\n".encode())
             code = "timeout"
     after = output_state(t)
-    changed = sorted(rel for rel, state in after.items() if before.get(rel) != state)
+    changed, same = [], []
+    for rel in sorted(rel for rel, state in after.items() if before.get(rel) != state):
+        (same if rel not in wanted and rel in before and registered.get(rel) == file_digest(t, rel) else changed).append(rel)
     record.update(finished=now(), seconds=round(time.monotonic() - clock, 3), exit_code=code,
                   removed=sorted(set(before) - set(after)), outputs=[], warnings=[])
     problems = []
@@ -366,8 +398,13 @@ def cmd_run(a):
                     raise ValueError("顶层不是对象")
             except ValueError as error:
                 problems.append(f"{rel} 不是合法的结果 JSON（{error}）")
+    if same:
+        record["unchanged"] = same
     if problems:
         record.update(status="failed", problems=problems, touched=changed)
+        for rel in sorted(wanted):
+            if (aside / rel).is_file():
+                (aside / rel).replace(t / rel)
     else:
         meta = {key: record[key] for key in ("script", "script_sha256", "inputs", "command", "seed")}
         meta.update(run=run_id, created=record["finished"])
@@ -381,16 +418,20 @@ def cmd_run(a):
                 kind, digest = "data", hash_path(t / rel)
             record["outputs"].append({"path": rel, "kind": kind, "sha256": digest})
         record["status"] = "ok"
+    if aside.is_dir():
+        shutil.rmtree(aside)
     record.update(log=f"runs/{log.name}", log_sha256=hash_path(log))
     (runs / f"{run_id}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if problems:
         tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
         report(f"运行 {run_id} 失败，没有登记任何输出", False,
-               problems + (["日志末尾："] + tail if tail else []) +
+               problems + [f"内容与上次登记相同、只改了修改时间，未登记：{', '.join(same)}。确为重新计算的，加 --outputs 声明后重跑"
+                           for _ in [0] if same] + (["日志末尾："] + tail if tail else []) +
                [f"运行记录保留在 runs/{run_id}.json，请在 log.md 记录这次失败"])
         sys.exit(1)
     report(f"运行 {run_id} 成功，登记 {len(record['outputs'])} 个输出", True,
            [f"{o['kind']}：{o['path']}" for o in record["outputs"]] + [f"[提醒] {w}" for w in record["warnings"]] +
+           [f"[提醒] 内容与上次登记相同、只改了修改时间，未登记：{', '.join(same)}" for _ in [0] if same] +
            ([] if inputs else ["[提醒] 未登记任何输入，数据或配置变化将无法追踪"]))
 
 
@@ -520,6 +561,12 @@ def lineage(t, inputs, label, made, seen):
     return errs
 
 
+def reused(log_text, rel):
+    """log.md 中类型为“沿用旧结果”、内容列出该文件且写了原因的行。"""
+    return any(len(row) > 3 and row[1] == "沿用旧结果" and rel in split_ids(row[2], slash=False) and filled(row[3], 4)
+               for row in rows(log_text))
+
+
 def check_output(t, meta, rel, digest, context, warnings, data=None):
     made, sealed, log_text = context
     if not isinstance(meta, dict):
@@ -541,8 +588,8 @@ def check_output(t, meta, rel, digest, context, warnings, data=None):
     if not any(isinstance(o, dict) and o.get("path") == rel and o.get("sha256") == digest for o in record.get("outputs") or []):
         return [f"{rel}：内容与运行 {meta['run']} 的输出记录不符，可能在运行后被修改，请用 run 重跑"]
     errs = check_meta(t, record, rel) + check_log(t, record, rel) + lineage(t, record.get("inputs"), rel, made, set())
-    if sealed and record.get("plan_sha256") != sealed and rel not in log_text:
-        errs.append(f"{rel}：运行时的计划版本与当前锁定版本不同。按新计划重跑，或在 log.md 写明 {rel} 可沿用的理由")
+    if sealed and record.get("plan_sha256") != sealed and not reused(log_text, rel):
+        errs.append(f"{rel}：运行时的计划版本与当前锁定版本不同。按新计划重跑；确可沿用时在 log.md 加一行，类型写“沿用旧结果”，内容写 {rel}，并写明理由")
     if warnings is not None and data is not None:
         warnings.extend("[提醒] " + w for w in hardcoded(resolve(t, str(record.get("script"))), data, rel))
     return errs
@@ -1863,6 +1910,14 @@ def mentions(item, lines):
     return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(item)}(?![A-Za-z0-9])", line) for line in lines)
 
 
+def visible_text(text, ext):
+    """去掉读者看不到的部分：注释、代码块、TeX 条件编译与 comment 环境。"""
+    if ext == "md":
+        return mask(text, r"<!--.*?-->|```.*?```|~~~.*?~~~", re.S)
+    text = mask(tex_body(text), r"\\iffalse\b.*?\\fi\b|\\begin\{comment\}.*?\\end\{comment\}", re.S)
+    return text
+
+
 def output_record(t, token):
     """结果键或图 → 生成它的运行记录；外部运行返回登记信息本身。"""
     try:
@@ -1883,6 +1938,7 @@ def check_trace(t, paper=True):
     plan = (t / "plan.md").read_text(encoding="utf-8")
     ids = hypothesis_ids(plan)
     experiments = {row[0]: split_ids(row[2]) for row in experiment_rows(plan)}
+    produces = {row[0]: split_ids(row[3], slash=False) for row in experiment_rows(plan)}
     formal = field(plan, "交付类型") == "paper"
     errors, info, targets, support, done = [], [], {}, {}, {}
     for row in findings_rows(t):
@@ -1909,6 +1965,11 @@ def check_trace(t, paper=True):
         hypotheses = split_ids(row[4])
         for item in split_ids(row[1]):
             if item in experiments:
+                files = [token if token.startswith(("figures/", "results/")) else f"results/{token.split('.')[0]}.json"
+                         for token, _ in targets[row[0]]]
+                if not files or any(name not in produces[item] for name in files):
+                    errors.append(f"{label}：实验 {item} 的结果须来自计划中的预期产出 {', '.join(produces[item])}")
+                    continue
                 done.setdefault(item, []).append(f"{row[5]}（{row[0]}）")
                 extra = [h for h in hypotheses if h in ids and h not in experiments[item]]
                 if extra:
@@ -1947,7 +2008,9 @@ def check_trace(t, paper=True):
     if source:
         text = source.read_text(encoding="utf-8")
         used = [(m[1], tuple(k for k in m[2].split(".") if k), m[0]) for m in PH.finditer(text)]
-        shown = {(source.parent / item).resolve() for item in referenced_files(text, source.suffix[1:])}
+        visible = visible_text(text, source.suffix[1:])
+        seen = [(m[1], tuple(k for k in m[2].split(".") if k)) for m in PH.finditer(visible)]
+        shown = {(source.parent / item).resolve() for item in referenced_files(visible, source.suffix[1:])}
         shown |= {path.with_suffix("") for path in shown}
         everything = [target for pairs in targets.values() for _, target in pairs]
         for stem, keys, raw in used:
@@ -1958,9 +2021,10 @@ def check_trace(t, paper=True):
             if not pairs:
                 continue
             if not any((token.startswith("figures/") and ((t / token).resolve() in shown or (t / token).resolve().with_suffix("") in shown))
-                       or (target[0] and any(stem == target[0] and keys[:len(target[1])] == target[1] for stem, keys, _ in used))
+                       or (target[0] and any(stem == target[0] and keys[:len(target[1])] == target[1] for stem, keys in seen))
                        for token, target in pairs):
-                errors.append(f"发现 {row[0]}（{row[6]}）没有写进正文：结果键未被占位符引用，图也未被引用。不支持或不确定的结果同样要报告")
+                errors.append(f"发现 {row[0]}（{row[6]}）没有写进正文：结果键未被正文中可见的占位符引用，图也未被引用"
+                              "（注释、代码块和条件编译中的不算）。不支持或不确定的结果同样要报告")
     if "导师" in field(plan, "任务来源"):
         for row in table_rows(section(plan, 0)):
             if len(row) >= 4:
