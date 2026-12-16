@@ -21,7 +21,9 @@ PLAN_FILL = {
     "什么结果算": "差异区间包含零", "目标产物与范围": "完整论文",
 }
 PLAN_ROWS = {3: "| H1 | 测试假设 | 文献依据 | 差异区间包含零 |", 5: "| 测试数据 | 公开下载 | 开放许可 | 一百条 | 近一年 | 未知 |",
-             6: "| 比率 | 正例占比 | 评价指标 | 文献 |", 8: "| 数据泄漏 | 内部 | 按实体切分 | 较低 |"}
+             6: "| 比率 | 正例占比 | 评价指标 | 文献 |", 7: "| E1 | 主实验 | H1 | results/test.json | 区间不含零算支持 |",
+             8: "| 数据泄漏 | 内部 | 按实体切分 | 较低 |"}
+FINDING = "| F1 | E1 | 发现 | test.rate | H1 | 完成 | 支持 | 统计 | 其他解释 | 局限 |"
 
 
 def add_row(plan, number, row):
@@ -93,7 +95,7 @@ class ResearchTests(unittest.TestCase):
         (self.task / "data/raw/input").write_text("0.6")
         (self.task / "code/test.py").write_text('from pathlib import Path\nimport json\nPath("results/test.json").write_text(json.dumps({"rate": float(Path("data/raw/input").read_text())}))')
         self.run_script("code/test.py", "data/raw/input")
-        (self.task / "findings.md").write_text("| F1 | 发现 | test.rate | H1 | 支持 | 统计 | 局限 |")
+        (self.task / "findings.md").write_text(FINDING)
         line = " Rate {{r:test.rate|.1%}}."
         text = self.source.read_text()
         self.source.write_text(text + line if self.source.suffix == ".md" else text.replace(r"\end{document}", line + r"\end{document}"))
@@ -120,7 +122,7 @@ class ResearchTests(unittest.TestCase):
         for name, value in {"指纹": research.fingerprint(self.task), "领域包": "ai,ms,bigdata", "日期": "2026-12-15",
                             "审稿人": "测试用审稿记录", "结论": "通过"}.items():
             text = re.sub(rf"^{name}：.*", f"{name}：{value}", text, flags=re.M)
-        general = [f"| G-{number:02} | 核对 | 通过 | 测试材料 | |" for number in range(1, 12)]
+        general = [f"| G-{number:02} | 核对 | 通过 | plan.md 第 3 节 | |" for number in range(1, 12)]
         domains = [f"| {prefix}-{number:02} | 重要 | 测试 | 不适用 | 测试任务未涉及该类设计 | |" for prefix, count in
                    [("AI", 16), ("MS", 16), ("BD", 14)] for number in range(1, count + 1)]
         for section, items in [(3, ["| 正文 | 论点 | 张三 | 是 | |", "| 结果 | 比率 | test.rate | 是 | |"]), (4, ["| 张三 | 论点 | sources/test.txt | 是 | |"]),
@@ -675,22 +677,25 @@ class ResearchTests(unittest.TestCase):
         self.prepare()
         self.results()
         self.reviewed()
-        (self.task / "findings.md").write_text("| F1 | 发现 | test.rate nosuch.metric | H1 H404 | 支持 | 统计 | 局限 |")
+        (self.task / "findings.md").write_text("| F1 | E1 | 发现 | test.rate nosuch.metric | H1 H404 | 完成 | 支持 | 统计 | 其他 | 局限 |")
         self.refingerprint()
         self.gate_fails("results/nosuch.json 不存在", "对应假设 H404 不在计划第 3 节")
-        (self.task / "findings.md").write_text("| F1 | 发现 | test.missing | H1 | 很支持 | 统计 | 局限 |")
+        (self.task / "findings.md").write_text("| F1 | E1 | 发现 | test.missing | H1 | 完成 | 很支持 | 统计 | 其他 | 局限 |")
         self.refingerprint()
         self.gate_fails("没有键 missing", "支持程度只能是")
 
     def test_scenario_l_every_hypothesis_is_answered(self):
         self.prepare()
-        self.plan.write_text(add_row(self.plan.read_text(), 3, "| H2 | 消融有效 | 文献 | 移除后无差异 |"))
+        plan = add_row(self.plan.read_text(), 3, "| H2 | 消融有效 | 文献 | 移除后无差异 |")
+        self.plan.write_text(plan)
+        self.assertIn("第 7 节没有对应实验：H2", self.cli("seal", expected=2))
+        self.plan.write_text(add_row(plan, 7, "| E2 | 消融 | H2 | results/ablation.json | 移除后区间不含零算支持 |"))
         self.cli("seal")
         self.results()
         self.reviewed()
-        self.gate_fails("H2：计划中的假设在 findings.md 没有结论")
+        self.gate_fails("H2：计划中的假设在 findings.md 没有结论", "实验 E2：计划中的实验在 findings.md 没有结果")
         log = self.task / "log.md"
-        log.write_text(log.read_text() + "| 2026-12-16 | 未执行 | H2 消融未做 | 算力不足，用户同意 | 不能做组件归因 | 局限节说明 |\n")
+        log.write_text(log.read_text() + "| 2026-12-16 | 未执行 | H2/E2 消融未做 | 算力不足，用户同意 | 不能做组件归因 | 局限节说明 |\n")
         self.refingerprint()
         self.assertIn("H2 未执行", self.cli("gate", "--offline"))
 
@@ -698,7 +703,7 @@ class ResearchTests(unittest.TestCase):
         self.prepare()
         self.results()
         self.reviewed()
-        (self.task / "findings.md").write_text("| F1 | 发现 | figures/none.png | 探索性 | 不确定 | 统计 | 局限 |")
+        (self.task / "findings.md").write_text("| F1 | 探索性 | 发现 | figures/none.png | 探索性 | 完成 | 不确定 | 统计 | 其他 | 局限 |")
         self.refingerprint()
         self.gate_fails("图 figures/none.png 不存在", "正文结果 {{r:test.rate|.1%}} 不在 findings.md")
 
@@ -741,7 +746,7 @@ class ResearchTests(unittest.TestCase):
         self.results()
         self.reviewed()
         report = self.report.read_text()
-        self.report.write_text(re.sub(r"\| (G-0[3-6]) \| 核对 \| 通过 \| 测试材料 \|", r"| \1 | 核对 | 不适用 | 无 |", report))
+        self.report.write_text(re.sub(r"\| (G-0[3-6]) \| 核对 \| 通过 \| plan\.md 第 3 节 \|", r"| \1 | 核对 | 不适用 | 无 |", report))
         self.gate_fails("G-03：“不适用”须写具体理由")
         self.report.write_text(report.replace("| G-07 | 核对 | 通过 |", "| G-07 | 核对 | 不适用 |"))
         self.gate_fails("G-07：该项对所有论文和综述都适用")
@@ -843,7 +848,7 @@ class ResearchTests(unittest.TestCase):
         self.gate_fails("AI-03：只有与其他项重复的检查可写“见 …”，本项只能引用 G-04")
         self.report.write_text(report.replace("| AI-01 | 重要 | 测试 | 不适用 | 测试任务未涉及该类设计 |", "| AI-01 | 重要 | 测试 | 通过 | 见 G-04 |"))
         self.gate_fails("AI-01：只有与其他项重复的检查可写“见 …”，本项须单独写证据")
-        changed = report.replace("| G-04 | 核对 | 通过 | 测试材料 |", "| G-04 | 核对 | 不适用 | 纯理论推导无统计量 |")
+        changed = report.replace("| G-04 | 核对 | 通过 | plan.md 第 3 节 |", "| G-04 | 核对 | 不适用 | 纯理论推导无统计量 |")
         self.report.write_text(changed.replace("| AI-03 | 重要 | 测试 | 不适用 | 测试任务未涉及该类设计 |", "| AI-03 | 重要 | 测试 | 通过 | 见 G-04 |"))
         self.gate_fails("AI-03：引用 G-04 时两项都须为“通过”")
 
@@ -868,3 +873,115 @@ class ResearchTests(unittest.TestCase):
         self.cli("gate", "--offline")
         self.assertEqual(research.use_text(dict(use=[1, 3])), "1,3")
         self.assertEqual(research.use_text(dict(use=2)), "2")
+
+    # ------------------------------------------------ 验收漏洞修复
+
+    def test_non_finite_values_cannot_render(self):
+        self.prepare()
+        self.results()
+        script = self.write_script("nan.py", 'Path("results/test.json").write_text(json.dumps({"rate": float("nan")}))')
+        self.run_script(script, "data/raw/input")
+        self.assertIn("不是有限数值", self.cli("render", expected=1))
+
+    def test_negative_finding_must_appear_in_paper(self):
+        self.prepare()
+        self.results()
+        self.reviewed()
+        script = self.write_script("other.py", 'Path("results/other.json").write_text(json.dumps({"gap": -0.02}))')
+        self.run_script(script, "data/raw/input")
+        findings = self.task / "findings.md"
+        findings.write_text(FINDING + "\n| F2 | 探索性 | 子集上无提升 | other.gap | 探索性 | 完成 | 不支持 | 区间含零 | 样本少 | 不能推广 |")
+        self.refingerprint()
+        self.gate_fails("发现 F2（不支持）没有写进正文")
+        self.source.write_text(self.source.read_text() + " 子集差值 {{r:other.gap|.2f}}。")
+        self.assertNotIn("没有写进正文", self.cli("gate", "--offline", expected=1))
+
+    def test_number_exception_context_must_be_unique(self):
+        self.init()
+        allow = self.task / "evidence/numbers-allow.jsonl"
+        self.source.write_text("参数为 5。另一组参数为 5。")
+        allow.write_text('{"literal":"5","context":"参数为 5","source":"预设"}')
+        self.assertIn("出现 2 次", self.cli("audit", expected=1))
+        allow.write_text('{"literal":"5","context":"5","source":"预设"}')
+        self.assertIn("至少两个字", self.cli("audit", expected=1))
+        allow.write_text('{"literal":"5","context":"参数为 5","source":"预设","line":1}')
+        self.assertIn("第 1 行出现 2 次", self.cli("audit", expected=1))
+        self.source.write_text("参数为 5。备选值取 5。")
+        allow.write_text('{"literal":"5","context":"参数为 5","source":"预设"}\n{"literal":"5","context":"备选值取 5","source":"预设"}')
+        self.cli("audit")
+
+    def test_results_before_seal_are_exploratory(self):
+        self.prepare()
+        (self.task / "evidence/plan.sha256").unlink()
+        self.results()
+        self.cli("seal")
+        self.reviewed()
+        self.gate_fails("由计划锁定前的运行生成，只能算探索")
+        self.run_script("code/test.py", "data/raw/input")
+        self.refingerprint()
+        self.cli("gate", "--offline")
+
+    def test_review_evidence_needs_location(self):
+        self.prepare()
+        self.results()
+        self.reviewed()
+        report = self.report.read_text()
+        self.report.write_text(report.replace("| G-01 | 核对 | 通过 | plan.md 第 3 节 |", "| G-01 | 核对 | 通过 | 已核对，没有问题 |"))
+        self.gate_fails("G-01：“通过”须写具体证据位置")
+        for location in ("第 2 节引言", "表 3", "results/test.json", "test.rate", "§4"):
+            self.report.write_text(report.replace("| G-01 | 核对 | 通过 | plan.md 第 3 节 |", f"| G-01 | 核对 | 通过 | {location} |"))
+            self.cli("gate", "--offline")
+
+    # ------------------------------------------------ 实验清单与执行状态
+
+    def test_experiment_plan_and_status(self):
+        self.prepare()
+        plan = self.plan.read_text()
+        self.plan.write_text(plan.replace(PLAN_ROWS[7] + "\n", ""))
+        self.assertIn("第 7 节实验清单至少需要一行", self.cli("seal", expected=2))
+        self.plan.write_text(add_row(plan, 7, "| E2 | 消融 | H1 | ablation.json | 移除后区间不含零 |"))
+        self.assertIn("预期产出写 results/ 或 figures/", self.cli("seal", expected=2))
+        self.plan.write_text(add_row(plan, 7, "| E2 | 消融 | H1 | results/ablation.json | 移除后区间不含零 |"))
+        self.cli("seal")
+        self.results()
+        self.reviewed()
+        output = self.gate_fails("实验 E2：计划中的实验在 findings.md 没有结果")
+        findings = self.task / "findings.md"
+        findings.write_text(FINDING + "\n| F2 | E2 | 消融 | test.rate | H1 | 部分完成 | 不确定 | 只跑一个种子 | 随机波动 | 不能归因 |")
+        self.refingerprint()
+        output = self.cli("gate", "--offline")
+        self.assertIn("F2 部分完成", output)
+        self.assertIn("H1 判为支持，但实验 E2 未完成", output)
+        findings.write_text(FINDING.replace("| 完成 |", "| 做完了 |"))
+        self.refingerprint()
+        self.gate_fails("执行状态只能是 完成 / 部分完成")
+        findings.write_text(FINDING.replace("| E1 |", "| E9 |"))
+        self.refingerprint()
+        self.gate_fails("实验 E9 不在计划第 7 节")
+        findings.write_text("| F1 | E1 | 发现 | test.rate | H1 | 支持 | 统计 | 局限 |")
+        self.refingerprint()
+        self.gate_fails("按 findings.md 模板的十列")
+
+    def test_status_and_next(self):
+        self.prepare()
+        self.plan.write_text(add_row(self.plan.read_text(), 7, "| E2 | 消融 | H1 | results/ablation.json | 移除后区间不含零 |"))
+        self.cli("seal")
+        output = self.cli("status")
+        self.assertIn("✓ 3 设计", output)
+        self.assertIn("→ 4 执行", output)
+        self.assertIn("✗ E1 主实验：缺 results/test.json", output)
+        self.assertIn("下一步：阶段 4 执行，先读 references/stages/execute.md", output)
+        self.results()
+        log = self.task / "log.md"
+        log.write_text(log.read_text() + "| 2026-12-16 | 未执行 | E2 消融未做 | 算力不足 | 不能归因 | 局限节说明 |\n")
+        output = self.cli("status")
+        self.assertIn("✓ E1 主实验", output)
+        self.assertIn("– E2 消融：未执行", output)
+        self.assertIn("最近日志", output)
+        self.assertIn("→ 7 审稿", output)
+        nxt = self.cli("next")
+        self.assertTrue(nxt.startswith("下一步：阶段 7 审稿"))
+        self.reviewed()
+        self.assertIn("自动检查全部通过", self.cli("next"))
+        self.plan.write_text(self.plan.read_text().replace("主分析：比较", "主分析：改了"))
+        self.assertIn("下一步：阶段 3 设计", self.cli("next"))

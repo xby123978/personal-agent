@@ -46,6 +46,7 @@ metadata:
 | `render <任务目录>` | 用结果值替换占位符，生成 `paper/paper.md` 或 `paper.tex` |
 | `audit <任务目录>` | 拦截未登记的结果和定量表达，另列需结合上下文判断的数量词 |
 | `cite <任务目录> [--literature] [-v] [--refresh]` | 加 `--literature` 查文献矩阵，默认查正文每次引用。核对每条摘录、来源版本和元数据，人工例外单列 |
+| `status <任务目录>` / `next <任务目录>` | 各阶段是否满足推进条件、计划实验的产出进度、最近日志和下一步；`next` 只显示下一步。只做导航，不代替 gate |
 | `fingerprint <任务目录>` | 当前论文和证据的指纹，写进审稿报告 |
 | `checklist <任务目录>` | 按计划中的领域输出审稿报告第 4、5 节表格，标出与主干重复的项 |
 | `gate <任务目录> [--offline] [--draft]` | 按计划中的交付类型检查。离线只用已有匹配记录和人工凭证，缺记录会失败。`--draft` 用于写作阶段，跳过审稿报告 |
@@ -61,7 +62,7 @@ metadata:
 | 1 问题 | [question.md](references/stages/question.md) | | plan.md 第 1–3 节 | 问题可回答，假设可证伪 |
 | 2 文献 | [literature.md](references/stages/literature.md) | 检索来源 | lit/、refs.bib、cite-claims.jsonl | `cite --literature` 通过 |
 | 3 设计 | [design.md](references/stages/design.md) | 按方法选择设计项 | plan.md 第 4–9 节 | **用户确认**后填写记录并运行 `seal` |
-| 4 执行 | [execute.md](references/stages/execute.md) | | data/、code/、results/、figures/ | `prov` 通过 |
+| 4 执行 | [execute.md](references/stages/execute.md) | | data/、code/、results/、figures/ | `prov` 通过，计划实验都有产出或未执行记录 |
 | 5 分析 | [analysis.md](references/stages/analysis.md) | 分析阶段必须产出 | results/、figures/、findings.md、log.md | `prov` 通过，偏离已记录 |
 | 6 写作 | [writing.md](references/stages/writing.md) | 报告规范 | paper/paper.src.* | `gate --draft` 通过 |
 | 7 审稿 | [review.md](references/stages/review.md) | 审稿检查表 | review/report.md | `gate` 全部通过 |
@@ -73,7 +74,7 @@ metadata:
 
 0. **导师定题：** 题目、创新点或方向由导师给出时，把计划顶部的 `任务来源` 改为“导师定题”，在第 0 节逐字记录原题、原话位置和每条要求，并把每条要求对应到第 3 节可证伪的假设。导师的创新点是待验证的目标，不是已成立的结论。结果不支持时如实报告、分析原因并给出后续建议；发现已有人做过、资源不足或方向需要调整时，列出证据请导师决定。
 1. **任务目录：** 用户指定的位置优先。其次，在 Git 仓库内放 `research/<slug>/`；不在仓库内则放 `~/research/<slug>/`。
-   目录已存在时，读 `plan.md`、`log.md`、`findings.md` 和审稿报告，从当前阶段接着做，不重建。
+   目录已存在时，先运行 `status`，按它指出的阶段读对应执行文件，再读 `plan.md`、`log.md`、`findings.md` 接着做，不重建。上下文压缩或换会话后同样先运行 `status`。
 2. **领域：** 按研究内容选择领域包。拿不准时问用户，给出推荐。
 3. 按用户目标选择 `--scope` 和 `--method` 后运行 `init`。论文格式默认 Markdown，LaTeX 使用 `--format tex`。保留计划模板的字段名与表格标题。旧任务先按 [迁移说明](references/migration.md) 核对。
    `--outline` 仅影响新稿章节。纯综述固定为 `review`。其他任务默认按质性 `qualitative`、理论 `theory` 或定量领域选提纲。定量单领域默认 `ai-method`、`management` 或 `bigdata`，跨领域默认 `empirical`。AI 应用选 `ai-application`，运筹优化选 `optimization`。已有稿件不覆盖，可据 [提纲清单](templates/outlines.json) 调整。写作时按 [写作阶段](references/stages/writing.md) 分节读取指导。
@@ -84,7 +85,7 @@ metadata:
 
 ## 推进规则
 
-- 每个阶段先读执行文件再动手。领域包只读当前阶段对应的小节（见流程表“领域包参与”列），审稿用 `checklist` 生成检查表。产物写进任务目录，不能只留在对话里。
+- 每个阶段先读执行文件再动手。不确定做到哪一步时运行 `next`。领域包只读当前阶段对应的小节（见流程表“领域包参与”列），审稿用 `checklist` 生成检查表。产物写进任务目录，不能只留在对话里。
 - 下游发现上游问题时，退回上游阶段，受影响的下游重做。未受影响的决定照常沿用。
 - 走第 3 阶段的任务，由用户确认计划后才能运行 `seal`。计划发生变化，保留旧版并按设计阶段重新确认。
 - 计划确认之前不做正式分析。可以先探查数据能否获取、有哪些字段、规模多大，
@@ -107,7 +108,7 @@ metadata:
 - 适用时附审稿报告路径，以及其中仍然存在的“重要”和“建议”项
 - 事前计划、正式预注册状态与实际偏离
 - 导师定题时，`gate` 输出的每条“导师要求 R… →”状态：支持、不支持、不确定或未执行
-- 计划中未执行的假设及原因、外部运行结果及其日志位置
+- 计划中未执行或部分完成的实验与假设及原因、外部运行结果及其日志位置
 - 只读过摘要的引用
 - 人工凭证核验的引用、自动无法匹配的摘录及其人工复核依据、保留预印本的原因
 - 局限与未完成项

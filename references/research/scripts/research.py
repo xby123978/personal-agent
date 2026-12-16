@@ -16,6 +16,7 @@
   excerpt      显示某引用键每条摘录在原文中的前后文，供核对是否断章取义
   search       在已登记原文中按关键词定位段落，不必整篇读入
   checklist    按计划领域生成审稿报告第 4、5 节的检查表
+  status       各阶段进度、计划实验的产出、最近日志和下一步（next 只显示下一步）
   fingerprint  打印论文 + 证据的当前指纹（审稿报告必须写这个值）
   seal         记录已由用户确认的计划版本，不代替用户确认
   gate         按 plan.md 中的交付类型检查材料
@@ -303,6 +304,12 @@ def hardcoded(script, data, label):
     return found
 
 
+def plan_sealed(t):
+    """运行时计划是否已锁定且未改动；锁定前的运行只能算探索。"""
+    seal = t / "evidence/plan.sha256"
+    return seal.is_file() and seal.read_text().strip() == hash_path(t / "plan.md")
+
+
 def cmd_run(a):
     t = load_task(a.task)
     argv = list(a.argv or [])
@@ -326,7 +333,7 @@ def cmd_run(a):
     log = runs / f"{run_id}.log"
     record = {"id": run_id, "script": task_rel(t, script), "script_sha256": hash_path(script), "inputs": inputs,
               "argv": argv, "command": shlex.join(argv), "seed": a.seed, "plan_sha256": hash_path(t / "plan.md"),
-              "python": sys.version.split()[0], "platform": platform.platform(), "started": now()}
+              "sealed": plan_sealed(t), "python": sys.version.split()[0], "platform": platform.platform(), "started": now()}
     if (t / "code/ENV.md").is_file():
         record["env_sha256"] = hash_path(t / "code/ENV.md")
     before, clock = output_state(t), time.monotonic()
@@ -402,7 +409,7 @@ def cmd_stamp(a):
     if not task_rel(t, log) or not log.is_file() or not log.stat().st_size:
         fail("--log 须是任务目录内非空的运行日志，例如 runs/external/<作业号>.log")
     meta = {"mode": "external", "script": task_rel(t, script), "script_sha256": hash_path(script),
-            "inputs": input_records(t, a.inputs), "command": a.command, "seed": a.seed, "note": a.note.strip(),
+            "inputs": input_records(t, a.inputs), "command": a.command, "seed": a.seed, "note": a.note.strip(), "sealed": plan_sealed(t),
             "log": task_rel(t, log), "log_sha256": hash_path(log), "created": now()}
     try:
         write_result_meta(f, meta) if is_result_file(rel) else write_figure_meta(f, meta)
@@ -664,6 +671,9 @@ def render_text(t, text, ext="md"):
         if cur is None or isinstance(cur, (dict, list)):
             errs.append(f"{where}：值不是标量")
             return m.group(0)
+        if isinstance(cur, float) and not math.isfinite(cur):
+            errs.append(f"{where}：值为 {cur}，不是有限数值，请检查计算过程")
+            return m.group(0)
         try:
             value = format(cur, spec) if spec else str(cur)
             return re.sub(r"(?<!\\)%", r"\\%", value) if ext == "tex" else value
@@ -791,6 +801,12 @@ def load_allow(t):
             if "line" not in e and not str(e.get("context") or "").strip():
                 errs.append(f"numbers-allow.jsonl 第 {i} 行须用 line 或 context 限定位置，不能对全文放行")
                 continue
+            context = norm_num(str(e.get("context") or ""))
+            literal = norm_num(str(e["literal"]))
+            if context and (literal not in context or len(context.replace(literal, "", 1).strip()) < 2):
+                errs.append(f"numbers-allow.jsonl 第 {i} 行 context 须是包含该数字的原文片段，并带上至少两个字的上下文")
+                continue
+            e["_row"] = i
             allow.append(e)
     return allow, errs
 
@@ -814,6 +830,18 @@ def check_audit(t, warnings=None):
     masked = audit_mask(raw, src.suffix[1:], warnings)
     allow, errs = load_allow(t)
     raw_lines = raw.splitlines()
+    usable = []
+    for e in allow:
+        context = str(e.get("context") or "")
+        if context:
+            scope = raw_lines[e["line"] - 1] if "line" in e and e["line"] <= len(raw_lines) else raw
+            count = scope.count(context)
+            if count > 1:
+                where = f"第 {e['line']} 行" if "line" in e else "正文"
+                errs.append(f"numbers-allow.jsonl 第 {e['_row']} 行 context 在{where}出现 {count} 次，须扩展到只匹配一处，或加 line")
+                continue
+        usable.append(e)
+    allow = usable
     found = 0
     for ln, line in enumerate(masked.splitlines(), 1):
         matches = list(NUM.finditer(line))
@@ -1624,6 +1652,40 @@ def hypothesis_ids(plan):
     return [row[0] for row in table_rows(section(plan, 3))]
 
 
+EXPERIMENT_ID = r"E\d{1,3}"
+
+
+def experiment_rows(plan):
+    return [row for row in table_rows(section(plan, 7)) if len(row) >= 5]
+
+
+def check_experiments(plan, ids):
+    """定量研究：每个假设至少对应一项实验，实验写明预期产出和判定标准。"""
+    data, errors, seen, covered = table_rows(section(plan, 7)), [], set(), set()
+    if not data:
+        return ["计划第 7 节实验清单至少需要一行：编号、内容、检验的假设、预期产出和判定标准"]
+    for row in data:
+        label = f"实验 {row[0]}"
+        if len(row) < 5 or not all(filled(cell, 2) for cell in row[1:5]):
+            errors.append(f"{label}：内容、检验的假设、预期产出和判定标准都要填写")
+            continue
+        if not re.fullmatch(EXPERIMENT_ID, row[0]):
+            errors.append(f"{label}：编号须写成 E1、E2")
+        if row[0] in seen:
+            errors.append(f"{label}：编号重复")
+        seen.add(row[0])
+        unknown = [item for item in split_ids(row[2]) if item not in ids]
+        if unknown:
+            errors.append(f"{label}：检验的假设 {', '.join(unknown)} 不在第 3 节")
+        covered.update(split_ids(row[2]))
+        if any(not item.startswith(("results/", "figures/")) for item in split_ids(row[3], slash=False)):
+            errors.append(f"{label}：预期产出写 results/ 或 figures/ 下的文件路径")
+    missing = [item for item in ids if item not in covered]
+    if missing:
+        errors.append("第 3 节以下假设在第 7 节没有对应实验：" + ", ".join(missing))
+    return errors
+
+
 def check_plan_content(plan, method):
     errors = []
     for prefix in dict.fromkeys(["方法及选择理由", "主分析", "领域包设计项", "正式预注册", "目标产物与范围",
@@ -1645,6 +1707,8 @@ def check_plan_content(plan, method):
         errors.append("第 3 节编号须写成 H1、P1、Q1 这类形式，供发现清单和导师要求引用")
     if len(set(ids)) != len(ids):
         errors.append("第 3 节编号有重复")
+    if method == "quantitative":
+        errors += check_experiments(plan, ids)
     return errors
 
 
@@ -1785,54 +1849,123 @@ def result_key(t, token):
     return stem, tuple(keys)
 
 
-def check_trace(t):
-    """计划假设 → 发现清单 → 结果文件 → 正文占位符，逐项对上。"""
+EXECUTION = ("完成", "部分完成")
+FINDING_COLUMNS = "实验、发现、结果键、对应假设、执行状态、支持程度、统计依据、其他可能解释和不能得出的结论"
+
+
+def skipped_rows(t):
+    log = t / "log.md"
+    return [" ".join(row) for row in rows(log.read_text(encoding="utf-8"))
+            if len(row) > 1 and "未执行" in row[1]] if log.is_file() else []
+
+
+def mentions(item, lines):
+    return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(item)}(?![A-Za-z0-9])", line) for line in lines)
+
+
+def output_record(t, token):
+    """结果键或图 → 生成它的运行记录；外部运行返回登记信息本身。"""
+    try:
+        if token.startswith("figures/"):
+            meta = json.loads((t / (token + ".meta.json")).read_text(encoding="utf-8")).get("_meta")
+        else:
+            stem = Path(token).stem if token.startswith("results/") else token.split(".")[0]
+            meta = json.loads((t / "results" / f"{stem}.json").read_text(encoding="utf-8")).get("_meta")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    return meta if meta.get("mode") == "external" else load_run(t, meta.get("run"))
+
+
+def check_trace(t, paper=True):
+    """计划假设与实验 → 发现清单 → 结果文件 → 正文，双向逐项对上。"""
     plan = (t / "plan.md").read_text(encoding="utf-8")
     ids = hypothesis_ids(plan)
-    errors, info, covered, support = [], [], [], {}
+    experiments = {row[0]: split_ids(row[2]) for row in experiment_rows(plan)}
+    formal = field(plan, "交付类型") == "paper"
+    errors, info, targets, support, done = [], [], {}, {}, {}
     for row in findings_rows(t):
         label = f"发现 {row[0]}"
-        if len(row) < 7 or not all(filled(cell) for cell in row[:6]):
-            errors.append(f"{label}：发现、结果键、对应假设、支持程度和统计依据都要填写")
+        if len(row) < 10 or not all(filled(cell) for cell in row[:10]):
+            errors.append(f"{label}：{FINDING_COLUMNS}都要填写（按 findings.md 模板的十列）")
             continue
-        for token in split_ids(row[2], slash=False):
+        targets[row[0]] = []
+        for token in split_ids(row[3], slash=False):
             target = result_key(t, token)
             if isinstance(target, str):
                 errors.append(f"{label}：{target}")
-            elif target[0]:
-                covered.append(target)
-        if row[4] not in SUPPORT:
+                continue
+            targets[row[0]].append((token, target))
+            record = output_record(t, token)
+            if formal and record is not None and record.get("sealed") is not True:
+                errors.append(f"{label}：{token} 由计划锁定前的运行生成，只能算探索。锁定后用 run 重跑")
+        if row[5] not in EXECUTION:
+            errors.append(f"{label}：执行状态只能是 {' / '.join(EXECUTION)}；没做的在 log.md 记为“未执行”")
+        elif row[5] == "部分完成":
+            info.append(f"[提醒] {label} 部分完成，论文和交付报告须说明缺了哪部分、对结论有何影响")
+        if row[6] not in SUPPORT:
             errors.append(f"{label}：支持程度只能是 {' / '.join(SUPPORT)}")
-        for token in split_ids(row[3]):
+        hypotheses = split_ids(row[4])
+        for item in split_ids(row[1]):
+            if item in experiments:
+                done.setdefault(item, []).append(f"{row[5]}（{row[0]}）")
+                extra = [h for h in hypotheses if h in ids and h not in experiments[item]]
+                if extra:
+                    errors.append(f"{label}：实验 {item} 在计划中不检验 {', '.join(extra)}")
+            elif "探索" not in item:
+                errors.append(f"{label}：实验 {item} 不在计划第 7 节（计划外分析写“探索性”）")
+        for token in hypotheses:
             if token in ids:
-                support.setdefault(token, []).append(f"{row[4]}（{row[0]}）")
+                support.setdefault(token, []).append(f"{row[6]}（{row[0]}）")
             elif "探索" not in token:
                 errors.append(f"{label}：对应假设 {token} 不在计划第 3 节（计划外分析写“探索性”）")
-    log = t / "log.md"
-    skipped = [" ".join(row) for row in rows(log.read_text(encoding="utf-8"))
-               if len(row) > 1 and "未执行" in row[1]] if log.is_file() else []
+    skipped = skipped_rows(t)
+    for item in experiments:
+        if item not in done:
+            if mentions(item, skipped):
+                done[item] = ["未执行"]
+            else:
+                errors.append(f"实验 {item}：计划中的实验在 findings.md 没有结果，也没有在 log.md 以“未执行”类型记录原因")
     for item in ids:
-        if item in support:
-            continue
-        if any(re.search(rf"(?<![A-Za-z0-9]){re.escape(item)}(?![A-Za-z0-9])", line) for line in skipped):
-            support[item] = ["未执行（见 log.md）"]
-            info.append(f"[提醒] {item} 未执行，论文和交付报告须说明原因及其对结论的影响")
-        else:
-            errors.append(f"{item}：计划中的假设在 findings.md 没有结论，也没有在 log.md 以“未执行”类型记录原因")
-    source = paper_src(t)
+        if item not in support:
+            if mentions(item, skipped):
+                support[item] = ["未执行（见 log.md）"]
+                info.append(f"[提醒] {item} 未执行，论文和交付报告须说明原因及其对结论的影响")
+            else:
+                errors.append(f"{item}：计划中的假设在 findings.md 没有结论，也没有在 log.md 以“未执行”类型记录原因")
+    status = {}
+    for item in ids:
+        planned = [e for e, hyps in experiments.items() if item in hyps]
+        states = {e: "、".join(done.get(e, ["无结果"])) for e in planned}
+        status[item] = "、".join(support.get(item, ["无结论"])) + ("，实验 " + "；".join(f"{e} {v}" for e, v in states.items())
+                                                                  if states else "")
+        weak = [e for e, v in states.items() if "完成（" not in v or "部分完成" in v]
+        if any(x.startswith("支持") for x in support.get(item, [])) and weak:
+            info.append(f"[提醒] {item} 判为支持，但实验 {', '.join(weak)} 未完成，须说明证据不完整或调整结论")
+    source = paper_src(t) if paper else None
     if source:
-        for match in PH.finditer(source.read_text(encoding="utf-8")):
-            keys = tuple(item for item in match[2].split(".") if item)
-            if keys[:1] == ("config",):
+        text = source.read_text(encoding="utf-8")
+        used = [(m[1], tuple(k for k in m[2].split(".") if k), m[0]) for m in PH.finditer(text)]
+        shown = {(source.parent / item).resolve() for item in referenced_files(text, source.suffix[1:])}
+        shown |= {path.with_suffix("") for path in shown}
+        everything = [target for pairs in targets.values() for _, target in pairs]
+        for stem, keys, raw in used:
+            if keys[:1] != ("config",) and not any(s_ == stem and keys[:len(k_)] == k_ for s_, k_ in everything if s_):
+                errors.append(f"正文结果 {raw} 不在 findings.md 的结果键中，写作只能使用已列出的发现")
+        for row in findings_rows(t):
+            pairs = targets.get(row[0])
+            if not pairs:
                 continue
-            if not any(stem == match[1] and keys[:len(prefix)] == prefix for stem, prefix in covered):
-                errors.append(f"正文结果 {match[0]} 不在 findings.md 的结果键中，写作只能使用已列出的发现")
+            if not any((token.startswith("figures/") and ((t / token).resolve() in shown or (t / token).resolve().with_suffix("") in shown))
+                       or (target[0] and any(stem == target[0] and keys[:len(target[1])] == target[1] for stem, keys, _ in used))
+                       for token, target in pairs):
+                errors.append(f"发现 {row[0]}（{row[6]}）没有写进正文：结果键未被占位符引用，图也未被引用。不支持或不确定的结果同样要报告")
     if "导师" in field(plan, "任务来源"):
         for row in table_rows(section(plan, 0)):
             if len(row) >= 4:
-                status = "；".join(f"{item}：{'、'.join(support.get(item, ['无结论']))}"
-                                  for item in split_ids(row[3]) if item in ids)
-                info.append(f"导师要求 {row[0]} → {status or row[3]}")
+                line = "；".join(f"{item}：{status[item]}" for item in split_ids(row[3]) if item in ids)
+                info.append(f"导师要求 {row[0]} → {line or row[3]}")
     return errors, info
 
 
@@ -1845,6 +1978,10 @@ OVERLAP = {"AI-03": "G-04", "AI-07": "G-04", "AI-08": "G-04", "BD-03": "G-04", "
            "MS-05": "G-08", "BD-12": "G-08", "BD-01": "G-09", "BD-05": "G-09", "MS-04": "AI-16"}
 EVIDENCE_PATH = re.compile(r"(?<![\w/.])((?:sources|results|figures|code|data|paper|lit|evidence|runs|review)/"
                            r"[^\s，。；;,|)）、`]+)")
+
+
+LOCATION = re.compile(EVIDENCE_PATH.pattern + r"|[A-Za-z_][\w\-]*\.[A-Za-z_][\w.\-]*|第\s*[\d一二三四五六七八九十]+\s*[节章页段行条]"
+                      r"|§\s*\d|\d+(?:\.\d+)*\s*节|(?:表|图|式|Table|Fig|Figure|Eq)\.?\s*\(?[\dA-Z]")
 
 
 def domain_levels(t):
@@ -1903,8 +2040,8 @@ def check_review(t, fp):
                 errs.append(f"{code}：该项对所有论文和综述都适用，不能填“不适用”")
             elif not filled(evidence, 8 if blocking else 4):
                 errs.append(f"{code}：“不适用”须写具体理由" + ("，阻断项至少 8 个字" if blocking else ""))
-        elif not filled(evidence, 2):
-            errs.append(f"{code}：“通过”须写证据位置")
+        elif not filled(evidence, 2) or not LOCATION.search(evidence):
+            errs.append(f"{code}：“通过”须写具体证据位置（文件路径、章节、表图编号或结果键），不能只写结论")
         seen.add(code)
     if required - seen:
         errs.append("未覆盖检查项：" + ", ".join(sorted(required - seen)))
@@ -1916,7 +2053,7 @@ def check_review(t, fp):
         errs.append("缺主张与证据核对记录、证据写成“同上”等占位，或存在不一致")
     if numeric:
         for row in findings_rows(t):
-            for token in split_ids(row[2], slash=False) if len(row) > 2 else []:
+            for token in split_ids(row[3], slash=False) if len(row) > 3 else []:
                 if token not in sections.get("2", ""):
                     errs.append(f"主张—证据核对缺发现 {row[0]} 的证据 {token}")
     for rel in external_outputs(t):
@@ -2117,6 +2254,106 @@ def cmd_checklist(a):
                 print(f"| {code} | {level} | {item}{note} |  |  |  |")
 
 
+# ---------------------------------------------------------------- status / next
+
+STAGES = {1: ("问题", "question.md", "问题可回答，假设可证伪"),
+          2: ("文献", "literature.md", "cite --literature 通过"),
+          3: ("设计", "design.md", "用户明确确认计划后运行 seal"),
+          4: ("执行", "execute.md", "prov 通过，计划中的实验都有产出或在 log.md 记为未执行"),
+          5: ("分析", "analysis.md", "findings.md 覆盖每个假设和实验，偏离已记录"),
+          6: ("写作", "writing.md", "gate --draft 通过"),
+          7: ("审稿", "review.md", "独立审稿后 gate 全部通过")}
+SCOPE_STAGES = {"paper": (1, 2, 3, 4, 5, 6, 7), "review": (1, 2, 6, 7), "design": (1, 2, 3)}
+
+
+def experiment_progress(t, plan):
+    """计划第 7 节每项实验的产出是否已由 run 登记。"""
+    problems = {error.split("：")[0].split(" ")[0] for error in check_prov(t)[0]}
+    skipped, lines = skipped_rows(t), []
+    for row in experiment_rows(plan):
+        outputs = split_ids(row[3], slash=False)
+        missing = [item for item in outputs if not (t / item).is_file()]
+        stale = [item for item in outputs if item in problems]
+        if mentions(row[0], skipped):
+            lines.append(("–", row[0], row[1], "未执行（见 log.md）"))
+        elif missing:
+            lines.append(("✗", row[0], row[1], "缺 " + ", ".join(missing)))
+        elif stale:
+            lines.append(("✗", row[0], row[1], "来源登记有问题：" + ", ".join(stale)))
+        else:
+            lines.append(("✓", row[0], row[1], ", ".join(outputs)))
+    return lines
+
+
+def stage_errors(t, number, plan, scope, numeric):
+    """返回该阶段推进条件未满足的问题；None 表示脚本不检查。"""
+    if number == 1:
+        errs = [] if "<题目>" not in plan and re.search(r"^- 主问题（RQ）[:：][ \t]*\S", plan, re.M) else ["请填写题目和主问题（RQ）"]
+        if scope != "review":
+            ids = hypothesis_ids(plan)
+            errs += ([] if ids else ["第 3 节还没有假设或待检验命题"]) + check_handoff(plan, ids)
+        return errs
+    if number == 2:
+        return check_cite(t, offline=True, scope="literature")[0]
+    if number == 3:
+        return check_plan(t)
+    if number == 4:
+        errs, n = check_prov(t)
+        if numeric:
+            errs += [f"实验 {e}：{note}" for mark, e, _, note in experiment_progress(t, plan) if mark == "✗"]
+            if not n:
+                errs.append("还没有用 run 生成的结果")
+        return errs if numeric or n else None
+    if number == 5:
+        if not numeric:
+            return None
+        return (["findings.md 还没有发现"] if not findings_rows(t) else []) + check_trace(t, paper=False)[0]
+    if number == 6:
+        errs = check_manuscript(t, numeric) + check_render(t, write=False)[0] + check_audit(t)[0]
+        errs += check_cite(t, offline=True, scope="all")[0]
+        return errs + (check_trace(t)[0] if numeric else [])
+    return check_review(t, fingerprint(t))
+
+
+def cmd_status(a, only_next=False):
+    t = load_task(a.task)
+    plan = (t / "plan.md").read_text(encoding="utf-8")
+    scope, method = field(plan, "交付类型"), field(plan, "研究方法")
+    if scope not in SCOPE_STAGES:
+        fail("plan.md 顶部缺交付类型（paper/review/design），先按模板填写")
+    numeric = scope == "paper" and method == "quantitative"
+    found = {number: stage_errors(t, number, plan, scope, numeric) for number in SCOPE_STAGES[scope]}
+    current = next((number for number, errs in found.items() if errs), None)
+    if not only_next:
+        print(f"任务：{t}（{scope} / {method}，{field(plan, '任务来源') or '自主选题'}）")
+        for number, errs in found.items():
+            mark = "—" if errs is None else "✓" if not errs else "→" if number == current else "✗"
+            note = "（脚本不检查，按阶段文件自查）" if errs is None else f"（{len(errs)} 个问题）" if errs else ""
+            print(f"  {mark} {number} {STAGES[number][0]}{note}")
+        progress = experiment_progress(t, plan) if numeric else []
+        if progress:
+            print("实验（计划第 7 节）")
+            for mark, e, name, note in progress:
+                print(f"  {mark} {e} {name}：{note}")
+        log = t / "log.md"
+        recent = [row for row in rows(log.read_text(encoding="utf-8")) if row[0] != "日期"][-3:] if log.is_file() else []
+        if recent:
+            print("最近日志")
+            for row in recent:
+                print("  " + " | ".join(row[:3]))
+    if current is None:
+        print("下一步：自动检查全部通过。运行 gate 并按 SKILL.md 的“交付”一节向用户报告")
+        return
+    name, document, condition = STAGES[current]
+    errs = found[current]
+    print(f"下一步：阶段 {current} {name}，先读 references/stages/{document}")
+    for item in errs[:8]:
+        print(f"  - {item}")
+    if len(errs) > 8:
+        print(f"  - …另有 {len(errs) - 8} 条")
+    print(f"  推进条件：{condition}")
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -2178,6 +2415,8 @@ def main():
     p.add_argument("--chars", type=int, default=300)
     p.add_argument("--limit", type=int, default=8)
     sp.add_parser("checklist", help="生成审稿报告第 4、5 节检查表").add_argument("task")
+    sp.add_parser("status", help="各阶段进度、实验进度、最近日志和下一步").add_argument("task")
+    sp.add_parser("next", help="只显示下一步要做什么").add_argument("task")
     args, command = sys.argv[1:], []
     if args[:1] == ["run"] and "--" in args:
         split = args.index("--")
@@ -2190,6 +2429,7 @@ def main():
         sys.exit(0 if ready else 1)
     {"init": cmd_init, "source": cmd_source, "seal": cmd_seal, "run": cmd_run, "stamp": cmd_stamp, "prov": cmd_prov,
      "render": cmd_render, "audit": cmd_audit, "excerpt": cmd_excerpt, "search": cmd_search, "checklist": cmd_checklist,
+     "status": cmd_status, "next": lambda a: cmd_status(a, only_next=True),
      "cite": cmd_cite, "fingerprint": cmd_fingerprint, "gate": cmd_gate}[a.cmd](a)
 
 
